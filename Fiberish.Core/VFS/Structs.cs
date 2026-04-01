@@ -1,0 +1,2306 @@
+using Fiberish.Core;
+using Fiberish.Diagnostics;
+using Fiberish.Memory;
+using Fiberish.Native;
+using Microsoft.Extensions.Logging;
+
+namespace Fiberish.VFS;
+
+internal interface ITaskWaitSource
+{
+    bool RegisterWait(LinuxFile linuxFile, FiberTask task, Action callback, short events);
+    IDisposable? RegisterWaitHandle(LinuxFile linuxFile, FiberTask task, Action callback, short events);
+}
+
+internal interface ITaskPollSource
+{
+    short Poll(LinuxFile linuxFile, FiberTask task, short events);
+}
+
+internal interface IDispatcherWaitSource
+{
+    bool RegisterWait(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback, short events);
+    IDisposable? RegisterWaitHandle(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback, short events);
+}
+
+internal readonly struct QueueReadinessWatch
+{
+    private readonly bool _isReadySnapshot;
+    private readonly Func<bool>? _isReadyProbe;
+
+    public QueueReadinessWatch(short eventMask, bool isReady, AsyncWaitQueue? queue, Action? resetStaleSignal = null)
+    {
+        EventMask = eventMask;
+        _isReadySnapshot = isReady;
+        _isReadyProbe = null;
+        Queue = queue;
+        ResetStaleSignal = resetStaleSignal;
+    }
+
+    public QueueReadinessWatch(short eventMask, Func<bool> isReadyProbe, AsyncWaitQueue? queue,
+        Action? resetStaleSignal = null)
+    {
+        EventMask = eventMask;
+        _isReadySnapshot = false;
+        _isReadyProbe = isReadyProbe ?? throw new ArgumentNullException(nameof(isReadyProbe));
+        Queue = queue;
+        ResetStaleSignal = resetStaleSignal;
+    }
+
+    public short EventMask { get; }
+    public bool IsReady => _isReadyProbe?.Invoke() ?? _isReadySnapshot;
+    public AsyncWaitQueue? Queue { get; }
+    public Action? ResetStaleSignal { get; }
+
+    public bool ShouldObserve(short requestedEvents)
+    {
+        return Queue != null && (requestedEvents & EventMask) != 0;
+    }
+
+    public void ResetIfStale()
+    {
+        // Linux poll(2): readiness means the requested I/O would not block.
+        // If the queue is still signaled after readiness became false, clear the stale edge
+        // before registering so we don't spuriously wake callbacks on non-ready fds.
+        if (!IsReady && Queue != null && Queue.IsSignaled)
+            ResetStaleSignal?.Invoke();
+    }
+}
+
+internal static class QueueReadinessRegistration
+{
+    public static short ComputeRevents(short events, in QueueReadinessWatch first,
+        in QueueReadinessWatch second = default)
+    {
+        short revents = 0;
+        revents |= ComputeWatchRevents(events, first);
+        revents |= ComputeWatchRevents(events, second);
+        return revents;
+    }
+
+    public static bool Register(Action callback, FiberTask task, short events, in QueueReadinessWatch first,
+        in QueueReadinessWatch second = default)
+    {
+        var registered = false;
+        registered |= RegisterWatch(callback, task, events, first);
+        registered |= RegisterWatch(callback, task, events, second);
+        return registered;
+    }
+
+    public static bool Register(Action callback, KernelScheduler scheduler, short events, in QueueReadinessWatch first,
+        in QueueReadinessWatch second = default)
+    {
+        var registered = false;
+        registered |= RegisterWatch(callback, scheduler, events, first);
+        registered |= RegisterWatch(callback, scheduler, events, second);
+        return registered;
+    }
+
+    public static IDisposable? RegisterHandle(Action callback, FiberTask task, short events,
+        in QueueReadinessWatch first, in QueueReadinessWatch second = default)
+    {
+        return RegisterHandleCore(callback, events, task, null, first, second);
+    }
+
+    public static IDisposable? RegisterHandle(Action callback, KernelScheduler scheduler, short events,
+        in QueueReadinessWatch first, in QueueReadinessWatch second = default)
+    {
+        return RegisterHandleCore(callback, events, null, scheduler, first, second);
+    }
+
+    private static short ComputeWatchRevents(short requestedEvents, in QueueReadinessWatch watch)
+    {
+        return watch.ShouldObserve(requestedEvents) && watch.IsReady ? watch.EventMask : (short)0;
+    }
+
+    private static bool RegisterWatch(Action callback, FiberTask task, short requestedEvents,
+        in QueueReadinessWatch watch)
+    {
+        if (!watch.ShouldObserve(requestedEvents))
+            return false;
+
+        if (watch.IsReady)
+        {
+            task.CommonKernel.ScheduleContinuation(callback, task);
+            return true;
+        }
+
+        watch.ResetIfStale();
+
+        watch.Queue!.Register(callback, task);
+        return true;
+    }
+
+    private static bool RegisterWatch(Action callback, KernelScheduler scheduler, short requestedEvents,
+        in QueueReadinessWatch watch)
+    {
+        if (!watch.ShouldObserve(requestedEvents))
+            return false;
+
+        if (watch.IsReady)
+        {
+            scheduler.Schedule(callback);
+            return true;
+        }
+
+        watch.ResetIfStale();
+
+        watch.Queue!.Register(callback, scheduler);
+        return true;
+    }
+
+    private static IDisposable? RegisterHandleCore(Action callback, short requestedEvents, FiberTask? task,
+        KernelScheduler? scheduler, in QueueReadinessWatch first, in QueueReadinessWatch second)
+    {
+        List<IDisposable>? registrations = null;
+        TryRegisterHandle(callback, requestedEvents, task, scheduler, first, ref registrations);
+        TryRegisterHandle(callback, requestedEvents, task, scheduler, second, ref registrations);
+        if (registrations == null || registrations.Count == 0)
+            return null;
+        if (registrations.Count == 1)
+            return registrations[0];
+        return new CompositeWaitRegistration(registrations);
+    }
+
+    private static void TryRegisterHandle(Action callback, short requestedEvents, FiberTask? task,
+        KernelScheduler? scheduler, in QueueReadinessWatch watch, ref List<IDisposable>? registrations)
+    {
+        if (!watch.ShouldObserve(requestedEvents))
+            return;
+
+        if (watch.IsReady)
+        {
+            ScheduleReadyCallback(callback, task, scheduler);
+            registrations ??= [];
+            registrations.Add(NoopWaitRegistration.Instance);
+            return;
+        }
+
+        watch.ResetIfStale();
+
+        var registration = task != null
+            ? watch.Queue!.RegisterCancelable(callback, task)
+            : watch.Queue!.RegisterCancelable(callback,
+                scheduler ?? throw new InvalidOperationException("Scheduler is required for wait registration."));
+        if (registration == null)
+            return;
+
+        registrations ??= [];
+        registrations.Add(registration);
+    }
+
+    private static void ScheduleReadyCallback(Action callback, FiberTask? task, KernelScheduler? scheduler)
+    {
+        if (task != null)
+        {
+            task.CommonKernel.ScheduleContinuation(callback, task);
+            return;
+        }
+
+        (scheduler ?? throw new InvalidOperationException("Scheduler is required for wait registration."))
+            .Schedule(callback);
+    }
+
+    private sealed class CompositeWaitRegistration : IDisposable
+    {
+        private readonly List<IDisposable> _registrations;
+
+        public CompositeWaitRegistration(List<IDisposable> registrations)
+        {
+            _registrations = registrations;
+        }
+
+        public void Dispose()
+        {
+            foreach (var registration in _registrations)
+                registration.Dispose();
+        }
+    }
+
+    private sealed class NoopWaitRegistration : IDisposable
+    {
+        public static readonly NoopWaitRegistration Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+}
+
+internal interface IHostMappedCacheDropper
+{
+    FilePageBackendDiagnostics GetMappedCacheDiagnostics();
+    long TrimMappedCache(bool aggressive);
+}
+
+public readonly record struct PageIoRequest(long PageIndex, long FileOffset, int Length);
+
+public readonly record struct ReadaheadRequest(long StartPageIndex, int PageCount);
+
+public readonly record struct WritePagesRequest(long StartPageIndex, long EndPageIndex, bool Sync);
+
+public interface IPageCacheOps
+{
+    int ReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer);
+    int Readahead(LinuxFile? linuxFile, ReadaheadRequest request);
+    int WritePage(LinuxFile? linuxFile, PageIoRequest request, ReadOnlySpan<byte> pageBuffer, bool sync);
+    int WritePages(LinuxFile? linuxFile, WritePagesRequest request);
+    int SetPageDirty(long pageIndex);
+}
+
+public interface IAddressSpaceOperations : IPageCacheOps
+{
+    int ReadFolio(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer);
+    int DirtyFolio(long pageIndex);
+    int Writepage(LinuxFile? linuxFile, PageIoRequest request, ReadOnlySpan<byte> pageBuffer, bool sync);
+    int Writepages(LinuxFile? linuxFile, WritePagesRequest request);
+    int InvalidateFolio(long pageIndex);
+    int ReleaseFolio(long pageIndex);
+}
+
+public delegate bool ReadOnlySpanVisitor(ReadOnlySpan<byte> buffer);
+
+public enum InodeType
+{
+    Unknown = 0,
+    File = 0x8000,
+    Directory = 0x4000,
+    Symlink = 0xA000,
+    CharDev = 0x2000,
+    BlockDev = 0x6000,
+    Fifo = 0x1000,
+    Socket = 0xC000
+}
+
+[Flags]
+public enum FileFlags
+{
+    O_RDONLY = 0,
+    O_WRONLY = 1,
+    O_RDWR = 2,
+    O_CREAT = 64,
+    O_EXCL = 128,
+    O_NOCTTY = 256,
+    O_TRUNC = 512,
+    O_APPEND = 1024,
+    O_NONBLOCK = 2048,
+    O_DIRECTORY = 65536,
+    O_NOFOLLOW = 131072,
+    O_CLOEXEC = 524288
+}
+
+public enum InodeRefKind
+{
+    KernelInternal = 0,
+    FileOpen = 1,
+    FileMmap = 2,
+    PathPin = 3
+}
+
+public abstract class FileSystem
+{
+    protected FileSystem(DeviceNumberManager? devManager)
+    {
+        DevManager = devManager ?? new DeviceNumberManager();
+    }
+
+    public string Name { get; set; } = "";
+    protected DeviceNumberManager DevManager { get; }
+
+    public abstract SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data);
+}
+
+public class FileSystemType
+{
+    public string Name { get; init; } = "";
+
+    public Func<DeviceNumberManager, FileSystem> Factory { get; init; } = _ =>
+        throw new InvalidOperationException("FileSystem factory is not configured.");
+
+    public FileSystem CreateFileSystem(DeviceNumberManager devManager)
+    {
+        ArgumentNullException.ThrowIfNull(devManager);
+        return Factory(devManager);
+    }
+
+    [Obsolete(
+        "Use CreateFileSystem(DeviceNumberManager) for mounted filesystems or CreateAnonymousFileSystem() for isolated tests/exports.")]
+    public FileSystem CreateFileSystem()
+    {
+        return CreateAnonymousFileSystem();
+    }
+
+    public FileSystem CreateAnonymousFileSystem()
+    {
+        return Factory(new DeviceNumberManager());
+    }
+}
+
+public abstract class SuperBlock
+{
+    private readonly LinkedList<Dentry> _dentryLru = new();
+    private readonly Dictionary<long, LinkedListNode<Dentry>> _dentryLruNodes = [];
+    private readonly DeviceNumberManager? _devManager;
+    private readonly HashSet<Dentry> _trackedDentries = [];
+
+    protected HashSet<Inode> AllInodes = [];
+
+    protected SuperBlock(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+    {
+        _devManager = devManager;
+        MemoryContext = memoryContext ?? MemoryRuntimeContext.Default;
+        // 0 means anonymous (no real device)
+        Dev = devManager?.Allocate() ?? 0;
+    }
+
+    public FileSystemType Type { get; set; } = null!;
+    public Dentry Root { get; set; } = null!;
+    public int BlockSize { get; set; } = 4096;
+    public List<Inode> Inodes { get; set; } = [];
+    public Lock Lock { get; } = new();
+    public MemoryRuntimeContext MemoryContext { get; internal set; }
+
+    /// <summary>
+    ///     Device ID for this superblock, encoded as (major &lt;&lt; 8) | minor.
+    ///     Allocated from DeviceNumberManager. 0 for anonymous superblocks.
+    /// </summary>
+    public uint Dev { get; }
+
+    // Reference counting for lifecycle management
+    public int RefCount { get; set; }
+
+    public void Get()
+    {
+        RefCount++;
+    }
+
+    public void Put()
+    {
+        if (--RefCount <= 0) Shutdown();
+    }
+
+    public bool HasActiveInodes()
+    {
+        return AllInodes.Any(i => i.HasActiveRuntimeRefs);
+    }
+
+    protected virtual void Shutdown()
+    {
+        // Release device number back to the pool
+        _devManager?.Free(Dev);
+        // Subclasses can override to clean up resources
+        AllInodes.Clear();
+        Inodes.Clear();
+        _trackedDentries.Clear();
+        _dentryLru.Clear();
+        _dentryLruNodes.Clear();
+    }
+
+    public virtual Inode AllocInode()
+    {
+        throw new NotSupportedException();
+    }
+
+    public virtual void WriteInode(Inode inode)
+    {
+    }
+
+    protected void TrackInode(Inode inode)
+    {
+        lock (Lock)
+        {
+            if (!AllInodes.Add(inode)) return;
+            Inodes.Add(inode);
+        }
+    }
+
+    internal void EnsureInodeTracked(Inode inode)
+    {
+        TrackInode(inode);
+    }
+
+    internal void RegisterDentry(Dentry dentry)
+    {
+        lock (Lock)
+        {
+            if (!_trackedDentries.Add(dentry)) return;
+            dentry.MarkTrackedBySuperBlock();
+            if (dentry.DentryRefCount == 0)
+                AddDentryToLruNoLock(dentry);
+        }
+    }
+
+    internal void UnregisterDentry(Dentry dentry)
+    {
+        lock (Lock)
+        {
+            if (!_trackedDentries.Remove(dentry)) return;
+            RemoveDentryFromLruNoLock(dentry);
+            dentry.MarkUntrackedBySuperBlock();
+        }
+    }
+
+    internal void NotifyDentryRefAcquired(Dentry dentry)
+    {
+        lock (Lock)
+        {
+            RemoveDentryFromLruNoLock(dentry);
+        }
+    }
+
+    internal void NotifyDentryRefReleasedToZero(Dentry dentry)
+    {
+        lock (Lock)
+        {
+            if (!_trackedDentries.Contains(dentry))
+                return;
+            AddDentryToLruNoLock(dentry);
+        }
+    }
+
+    internal List<Dentry> SnapshotDentryLru()
+    {
+        lock (Lock)
+        {
+            return _dentryLru.ToList();
+        }
+    }
+
+    private void AddDentryToLruNoLock(Dentry dentry)
+    {
+        if (_dentryLruNodes.ContainsKey(dentry.Id))
+        {
+            dentry.SetLruState(true);
+            return;
+        }
+
+        var node = _dentryLru.AddLast(dentry);
+        _dentryLruNodes[dentry.Id] = node;
+        dentry.SetLruState(true);
+    }
+
+    private void RemoveDentryFromLruNoLock(Dentry dentry)
+    {
+        if (!_dentryLruNodes.Remove(dentry.Id, out var node))
+        {
+            dentry.SetLruState(false);
+            return;
+        }
+
+        _dentryLru.Remove(node);
+        dentry.SetLruState(false);
+    }
+
+    internal void RemoveInodeFromTracking(Inode inode)
+    {
+        lock (Lock)
+        {
+            Inodes.Remove(inode);
+            AllInodes.Remove(inode);
+        }
+    }
+}
+
+public abstract class Inode : IAddressSpaceOperations
+{
+    // All dentries pointing to this inode (hard links / aliases).
+    // Exposed as read-only; callers must go through BindInode/UnbindInode.
+    private readonly List<Dentry> _dentries = [];
+    private int _lookupFailureError = -(int)Errno.ENOENT;
+    private VMAManager[] _mappedAddressSpaces = [];
+
+    /// <summary>
+    ///     Per-inode page cache / address_space. Lazily created on first file mmap.
+    /// </summary>
+    public AddressSpace? Mapping { get; set; }
+
+    public VmBackingManager? MappingManager { get; set; }
+
+    public virtual ulong Ino { get; set; }
+    public virtual InodeType Type { get; set; }
+    public virtual int Mode { get; set; }
+    public virtual int Uid { get; set; }
+    public virtual int Gid { get; set; }
+    public virtual ulong Size { get; set; }
+    public virtual DateTime MTime { get; set; } = DateTime.Now;
+    public virtual DateTime ATime { get; set; } = DateTime.Now;
+    public virtual DateTime CTime { get; set; } = DateTime.Now;
+
+    /// <summary>
+    ///     Device ID for this inode. Defaults to the owning superblock's Dev.
+    ///     If the inode is detached from any superblock, report 0 instead of a fake device id.
+    /// </summary>
+    public virtual uint Dev => SuperBlock?.Dev ?? 0;
+
+    /// <summary>
+    ///     Device number (rdev) for character/block devices.
+    ///     Encoded as (major << 8) | minor for compatibility.
+    /// </summary>
+    public virtual uint Rdev { get; set; }
+
+    public SuperBlock SuperBlock { get; set; } = null!;
+    public IReadOnlyList<Dentry> Dentries => _dentries;
+    public Lock Lock { get; } = new();
+
+    // Reference counting for lifecycle management
+    public int RefCount { get; set; }
+    public int FileOpenRefCount { get; private set; }
+    public int FileMmapRefCount { get; private set; }
+    public int PathPinRefCount { get; private set; }
+    public int KernelInternalRefCount { get; private set; }
+    public bool HasActiveRuntimeRefs => FileOpenRefCount > 0 || FileMmapRefCount > 0 || PathPinRefCount > 0;
+    public int LinkCount { get; private set; }
+    public bool HasExplicitLinkCount { get; private set; }
+    public bool IsCacheEvicted { get; private set; }
+    public bool IsFinalized { get; private set; }
+
+    /// <summary>
+    ///     Whether this inode supports file-backed mmap.
+    ///     Most inodes (devices, sockets, proc dynamic files, anon inodes) do not.
+    /// </summary>
+    public virtual bool SupportsMmap => false;
+
+    public virtual int ReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
+    {
+        return AopsReadPage(linuxFile, request, pageBuffer);
+    }
+
+    public virtual int Readahead(LinuxFile? linuxFile, ReadaheadRequest request)
+    {
+        return AopsReadahead(linuxFile, request);
+    }
+
+    public virtual int WritePage(LinuxFile? linuxFile, PageIoRequest request, ReadOnlySpan<byte> pageBuffer, bool sync)
+    {
+        return AopsWritePage(linuxFile, request, pageBuffer, sync);
+    }
+
+    public virtual int WritePages(LinuxFile? linuxFile, WritePagesRequest request)
+    {
+        return AopsWritePages(linuxFile, request);
+    }
+
+    public virtual int SetPageDirty(long pageIndex)
+    {
+        return AopsSetPageDirty(pageIndex);
+    }
+
+    public virtual int ReadFolio(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
+    {
+        return ReadPage(linuxFile, request, pageBuffer);
+    }
+
+    public virtual int DirtyFolio(long pageIndex)
+    {
+        return SetPageDirty(pageIndex);
+    }
+
+    public virtual int Writepage(LinuxFile? linuxFile, PageIoRequest request, ReadOnlySpan<byte> pageBuffer, bool sync)
+    {
+        return WritePage(linuxFile, request, pageBuffer, sync);
+    }
+
+    public virtual int Writepages(LinuxFile? linuxFile, WritePagesRequest request)
+    {
+        return WritePages(linuxFile, request);
+    }
+
+    public virtual int InvalidateFolio(long pageIndex)
+    {
+        Mapping?.RemovePagesInRange((uint)pageIndex, (uint)pageIndex + 1);
+        return 0;
+    }
+
+    public virtual int ReleaseFolio(long pageIndex)
+    {
+        Mapping?.RemovePagesInRange((uint)pageIndex, (uint)pageIndex + 1, static page => !page.Dirty);
+        return 0;
+    }
+
+    public virtual int UpdateTimes(DateTime? atime, DateTime? mtime, DateTime? ctime)
+    {
+        if (atime.HasValue) ATime = atime.Value;
+        if (mtime.HasValue) MTime = mtime.Value;
+        if (ctime.HasValue) CTime = ctime.Value;
+        return 0;
+    }
+
+    public virtual void InvalidateInodePages2Range(uint startPageIndex, uint endPageIndex)
+    {
+        Mapping?.RemovePagesInRange(startPageIndex, endPageIndex, static page => !page.Dirty);
+    }
+
+    public virtual void TruncateInodePagesRange(long start, long end)
+    {
+        if (end < start) return;
+        if (Mapping == null) return;
+        var startPage = (uint)Math.Max(0, start / LinuxConstants.PageSize);
+        var endPageExclusive = (uint)Math.Max(startPage, (end + LinuxConstants.PageSize) / LinuxConstants.PageSize);
+        Mapping.RemovePagesInRange(startPage, endPageExclusive);
+    }
+
+    public virtual void UnmapMappingRange(long start, long len, bool evenCows)
+    {
+        ProcessAddressSpaceSync.UnmapMappingRange(this, start, len, evenCows);
+    }
+
+    public void AcquireRef(InodeRefKind kind, string? reason = null)
+    {
+        var before = RefCount;
+        if (before < 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.AcquireRef invalid ino={Ino} type={Type} ref={before} kind={kind} reason={reason}");
+            return;
+        }
+
+        if (IsFinalized)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.AcquireRef on finalized inode ino={Ino} type={Type} kind={kind} reason={reason}");
+            return;
+        }
+
+        if (IsCacheEvicted)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.AcquireRef on cache-evicted inode ino={Ino} type={Type} kind={kind} reason={reason}");
+            return;
+        }
+
+        IncrementRefKind(kind);
+        RefCount++;
+        VfsDebugTrace.RecordRefChange(this, $"Inode.AcquireRef.{kind}", before, RefCount, reason);
+    }
+
+    public void ReleaseRef(InodeRefKind kind, string? reason = null)
+    {
+        var before = RefCount;
+        if (before <= 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.ReleaseRef underflow ino={Ino} type={Type} ref={before} kind={kind} reason={reason}");
+            return;
+        }
+
+        if (!DecrementRefKind(kind))
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.ReleaseRef kind underflow ino={Ino} type={Type} kind={kind} reason={reason}");
+            return;
+        }
+
+        RefCount = before - 1;
+        VfsDebugTrace.RecordRefChange(this, $"Inode.ReleaseRef.{kind}", before, RefCount, reason);
+        TryFinalizeDelete($"ReleaseRef.{kind}", reason);
+    }
+
+    public void SetInitialLinkCount(int linkCount, string? reason = null)
+    {
+        if (linkCount < 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.SetInitialLinkCount negative ino={Ino} type={Type} link={linkCount} reason={reason}");
+            return;
+        }
+
+        var before = LinkCount;
+        LinkCount = linkCount;
+        HasExplicitLinkCount = true;
+        VfsDebugTrace.RecordLinkChange(this, "Inode.SetInitialLinkCount", before, LinkCount, reason);
+        TryFinalizeDelete("SetInitialLinkCount", reason);
+    }
+
+    public void IncLink(string? reason = null)
+    {
+        EnsureLinkCountInitialized("IncLink");
+        var before = LinkCount;
+        LinkCount++;
+        CTime = DateTime.Now;
+        VfsDebugTrace.RecordLinkChange(this, "Inode.IncLink", before, LinkCount, reason);
+    }
+
+    public void DecLink(string? reason = null)
+    {
+        EnsureLinkCountInitialized("DecLink");
+        var before = LinkCount;
+        if (before <= 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Inode.DecLink underflow ino={Ino} type={Type} link={before} reason={reason}");
+            return;
+        }
+
+        LinkCount = before - 1;
+        CTime = DateTime.Now;
+        VfsDebugTrace.RecordLinkChange(this, "Inode.DecLink", before, LinkCount, reason);
+        TryFinalizeDelete("DecLink", reason);
+    }
+
+    public uint GetLinkCountForStat()
+    {
+        if (HasExplicitLinkCount)
+            return (uint)Math.Max(0, LinkCount);
+        return (uint)GetDefaultLinkCountForType();
+    }
+
+    public bool TryEvictCache(string operation, string? reason = null)
+    {
+        if (IsCacheEvicted) return false;
+        if (RefCount != 0) return false;
+        IsCacheEvicted = true;
+        VfsDebugTrace.RecordCacheEvict(this, operation, reason);
+        OnEvictCache();
+        return true;
+    }
+
+    public bool TryFinalizeDelete(string operation, string? reason = null)
+    {
+        if (IsFinalized) return false;
+        if (!HasExplicitLinkCount) return false;
+        if (RefCount != 0 || LinkCount != 0) return false;
+        IsFinalized = true;
+        VfsDebugTrace.RecordFinalize(this, operation, reason);
+        OnFinalizeDelete();
+        // Finalized (nlink=0 && ref=0) inodes are dead objects and should not linger in cache.
+        TryEvictCache($"Finalize.{operation}", reason);
+        return true;
+    }
+
+    private void EnsureLinkCountInitialized(string source)
+    {
+        if (HasExplicitLinkCount) return;
+        LinkCount = GetDefaultLinkCountForType();
+        HasExplicitLinkCount = true;
+        VfsDebugTrace.RecordLinkChange(this, $"Inode.{source}.InitDefault", 0, LinkCount, null);
+    }
+
+    private int GetDefaultLinkCountForType()
+    {
+        return Type == InodeType.Directory ? 2 : 1;
+    }
+
+    private void IncrementRefKind(InodeRefKind kind)
+    {
+        switch (kind)
+        {
+            case InodeRefKind.FileOpen:
+                FileOpenRefCount++;
+                break;
+            case InodeRefKind.FileMmap:
+                FileMmapRefCount++;
+                break;
+            case InodeRefKind.PathPin:
+                PathPinRefCount++;
+                break;
+            case InodeRefKind.KernelInternal:
+                KernelInternalRefCount++;
+                break;
+            default:
+                VfsDebugTrace.FailInvariant($"Inode.IncrementRefKind unknown kind={kind} ino={Ino}");
+                break;
+        }
+    }
+
+    private bool DecrementRefKind(InodeRefKind kind)
+    {
+        switch (kind)
+        {
+            case InodeRefKind.FileOpen:
+                if (FileOpenRefCount <= 0) return false;
+                FileOpenRefCount--;
+                return true;
+            case InodeRefKind.FileMmap:
+                if (FileMmapRefCount <= 0) return false;
+                FileMmapRefCount--;
+                return true;
+            case InodeRefKind.PathPin:
+                if (PathPinRefCount <= 0) return false;
+                PathPinRefCount--;
+                return true;
+            case InodeRefKind.KernelInternal:
+                if (KernelInternalRefCount <= 0) return false;
+                KernelInternalRefCount--;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    internal void AttachAliasDentry(Dentry dentry, string reason)
+    {
+        if (dentry.Inode != this)
+            VfsDebugTrace.FailInvariant(
+                $"AttachAliasDentry inode mismatch ino={Ino} dentry={dentry.Name} dentryInode={dentry.Inode?.Ino}");
+
+        if (_dentries.Contains(dentry))
+            VfsDebugTrace.FailInvariant($"AttachAliasDentry duplicate ino={Ino} dentry={dentry.Name}");
+
+        _dentries.Add(dentry);
+        VfsDebugTrace.RecordDentryBinding(this, dentry, "attach", reason);
+        VfsDebugTrace.AssertDentryMembership(dentry, "AttachAliasDentry");
+    }
+
+    internal bool DetachAliasDentry(Dentry dentry, string reason)
+    {
+        var removed = _dentries.Remove(dentry);
+        VfsDebugTrace.RecordDentryBinding(this, dentry, removed ? "detach" : "detach-miss", reason);
+        if (!removed) return false;
+        if (dentry.Inode != null && dentry.Inode != this)
+            VfsDebugTrace.FailInvariant(
+                $"DetachAliasDentry inode mismatch ino={Ino} dentry={dentry.Name} dentryInode={dentry.Inode?.Ino}");
+        return true;
+    }
+
+    internal void RegisterMappedAddressSpace(VMAManager addressSpace)
+    {
+        foreach (var mapped in _mappedAddressSpaces)
+            if (ReferenceEquals(mapped, addressSpace))
+                return;
+        var next = new VMAManager[_mappedAddressSpaces.Length + 1];
+        Array.Copy(_mappedAddressSpaces, next, _mappedAddressSpaces.Length);
+        next[^1] = addressSpace;
+        _mappedAddressSpaces = next;
+    }
+
+    internal void UnregisterMappedAddressSpace(VMAManager addressSpace)
+    {
+        var index = -1;
+        for (var i = 0; i < _mappedAddressSpaces.Length; i++)
+            if (ReferenceEquals(_mappedAddressSpaces[i], addressSpace))
+            {
+                index = i;
+                break;
+            }
+
+        if (index < 0) return;
+        if (_mappedAddressSpaces.Length == 1)
+        {
+            _mappedAddressSpaces = [];
+            return;
+        }
+
+        var next = new VMAManager[_mappedAddressSpaces.Length - 1];
+        if (index > 0)
+            Array.Copy(_mappedAddressSpaces, 0, next, 0, index);
+        if (index < _mappedAddressSpaces.Length - 1)
+            Array.Copy(_mappedAddressSpaces, index + 1, next, index, _mappedAddressSpaces.Length - index - 1);
+        _mappedAddressSpaces = next;
+    }
+
+    internal VMAManager[] SnapshotMappedAddressSpaces()
+    {
+        return _mappedAddressSpaces;
+    }
+
+    public uint GetDebugNlinkForStat(string source, uint nlink)
+    {
+        VfsDebugTrace.RecordStatNlink(this, source, nlink);
+        return nlink;
+    }
+
+    protected virtual void OnEvictCache()
+    {
+        // Release page-cache resources and remove inode from in-core tracking.
+        MappingManager?.ReleaseMapping(this);
+        SuperBlock?.RemoveInodeFromTracking(this);
+    }
+
+    protected virtual void OnFinalizeDelete()
+    {
+    }
+
+    protected void SetLookupFailureError(int errno)
+    {
+        _lookupFailureError = errno == 0 ? -(int)Errno.ENOENT : errno;
+    }
+
+    public virtual int ConsumeLookupFailureError(string name)
+    {
+        _ = name;
+        var error = _lookupFailureError;
+        _lookupFailureError = -(int)Errno.ENOENT;
+        return error == 0 ? -(int)Errno.ENOENT : error;
+    }
+
+    // Operations
+    public virtual Dentry? Lookup(string name)
+    {
+        return null;
+    }
+
+    /// <summary>
+    ///     Revalidate a cached child dentry before path walk uses it.
+    ///     Return false to drop cache and force fresh Lookup(name).
+    /// </summary>
+    public virtual bool RevalidateCachedChild(Dentry parent, string name, Dentry cached)
+    {
+        return true;
+    }
+
+    public virtual int Create(Dentry dentry, int mode, int uid, int gid)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Truncate(long length)
+    {
+        return -(int)Errno.ENOSYS;
+    }
+
+    public virtual int Mkdir(Dentry dentry, int mode, int uid, int gid)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Unlink(string name)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Rmdir(string name)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Link(Dentry dentry, Inode oldInode)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Rename(string oldName, Inode newParent, string newName)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Symlink(Dentry dentry, string target, int uid, int gid)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Mknod(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int Readlink(out string? target)
+    {
+        target = null;
+        return -(int)Errno.EINVAL;
+    }
+
+    public int ReadToHost(FiberTask? task, LinuxFile file, Span<byte> buffer, long offset = -1)
+    {
+        return ReadSpan(task, file, buffer, offset);
+    }
+
+    public int WriteFromHost(FiberTask? task, LinuxFile file, ReadOnlySpan<byte> buffer, long offset = -1)
+    {
+        return WriteSpan(task, file, buffer, offset);
+    }
+
+    protected internal virtual int ReadSpan(FiberTask? task, LinuxFile linuxFile, Span<byte> buffer, long offset)
+    {
+        return ReadSpan(linuxFile, buffer, offset);
+    }
+
+    protected internal virtual int ReadSpan(LinuxFile linuxFile, Span<byte> buffer, long offset)
+    {
+        return 0;
+    }
+
+    protected internal virtual int WriteSpan(FiberTask? task, LinuxFile linuxFile, ReadOnlySpan<byte> buffer,
+        long offset)
+    {
+        return WriteSpan(linuxFile, buffer, offset);
+    }
+
+    protected internal virtual int WriteSpan(LinuxFile linuxFile, ReadOnlySpan<byte> buffer, long offset)
+    {
+        if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
+        return 0;
+    }
+
+    public virtual async ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, IReadOnlyList<Iovec> iovs,
+        long offset, int flags)
+    {
+        var updatePosition = offset == -1;
+        var currentOffset = updatePosition ? file.Position : offset;
+        var totalRead = 0;
+
+        for (var i = 0; i < iovs.Count; i++)
+        {
+            var iov = iovs[i];
+            if (iov.Len == 0) continue;
+
+            var iovProcessed = 0u;
+            while (iovProcessed < iov.Len)
+            {
+                var currAddr = iov.BaseAddr + iovProcessed;
+                var ptr = engine.GetPhysicalAddressSafe(currAddr, true); // true = We are writing TO guest memory
+                if (ptr == IntPtr.Zero)
+                    if (engine.PageFaultResolver != null && engine.PageFaultResolver(currAddr, true))
+                        ptr = engine.GetPhysicalAddressSafe(currAddr, true);
+
+                if (ptr == IntPtr.Zero) return totalRead > 0 ? totalRead : -(int)Errno.EFAULT;
+
+                var pageOffset = currAddr & 0xFFF;
+                var chunkLen = Math.Min(iov.Len - iovProcessed, 4096 - pageOffset);
+
+                while (true)
+                {
+                    int n;
+                    unsafe
+                    {
+                        var span = new Span<byte>((void*)ptr, (int)chunkLen);
+                        n = ReadSpan(task, file, span, currentOffset);
+                    }
+
+                    if (n == -(int)Errno.EAGAIN)
+                    {
+                        if ((file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & 0x00000008) != 0 /* RWF_NOWAIT */)
+                        {
+                            if (updatePosition) file.Position = currentOffset;
+                            return totalRead > 0 ? totalRead : -(int)Errno.EAGAIN;
+                        }
+
+                        if (task == null)
+                        {
+                            if (updatePosition) file.Position = currentOffset;
+                            return totalRead > 0 ? totalRead : -(int)Errno.EAGAIN;
+                        }
+
+                        if (await WaitForRead(file, task) == AwaitResult.Interrupted)
+                        {
+                            if (updatePosition) file.Position = currentOffset;
+                            return totalRead > 0 ? totalRead : -(int)Errno.ERESTARTSYS;
+                        }
+
+                        continue;
+                    }
+
+                    if (n > 0)
+                    {
+                        totalRead += n;
+                        currentOffset += n;
+                        iovProcessed += (uint)n;
+                        if (n < chunkLen)
+                        {
+                            if (updatePosition) file.Position = currentOffset;
+                            return totalRead;
+                        }
+
+                        break; // Processed this chunk
+                    }
+
+                    // EOF or real error (n <= 0)
+                    if (updatePosition) file.Position = currentOffset;
+                    return totalRead > 0 ? totalRead : n;
+                }
+            }
+        }
+
+        if (updatePosition) file.Position = currentOffset;
+        return totalRead;
+    }
+
+    public virtual async ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task,
+        IReadOnlyList<Iovec> iovs, long offset, int flags)
+    {
+        var updatePosition = offset == -1;
+        var append = (file.Flags & FileFlags.O_APPEND) != 0;
+        var currentOffset = updatePosition
+            ? append ? (long)Size : file.Position
+            : offset;
+        var sizeBeforeWrite = (long)Size;
+        var totalWritten = 0;
+
+        int FinalizeWriteResult(int rc)
+        {
+            if (rc > 0)
+            {
+                var sizeAfterWrite = (long)Size;
+                if (sizeAfterWrite > sizeBeforeWrite && MappingManager != null)
+                {
+                    // Truncate notification might be needed but typically memory context handles this elsewhere, or we do it if needed
+                    // Actually, let's let caller handle it, or we can just ignore it here since VFS handles size.
+                    // Wait, Fiberish.Core.Syscalls used to do: ProcessAddressSpaceSync.NotifyInodeTruncated
+                    // We don't have access to ProcessAddressSpaceSync here.
+                }
+            }
+
+            if (updatePosition) file.Position = currentOffset;
+            return rc;
+        }
+
+        for (var i = 0; i < iovs.Count; i++)
+        {
+            var iov = iovs[i];
+            if (iov.Len == 0) continue;
+
+            var iovProcessed = 0u;
+            while (iovProcessed < iov.Len)
+            {
+                var currAddr = iov.BaseAddr + iovProcessed;
+                var ptr = engine.GetPhysicalAddressSafe(currAddr, false); // false = We are reading FROM guest memory
+                if (ptr == IntPtr.Zero)
+                    if (engine.PageFaultResolver != null && engine.PageFaultResolver(currAddr, false))
+                        ptr = engine.GetPhysicalAddressSafe(currAddr, false);
+
+                if (ptr == IntPtr.Zero)
+                    return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EFAULT);
+
+                var pageOffset = currAddr & 0xFFF;
+                var chunkLen = Math.Min(iov.Len - iovProcessed, 4096 - pageOffset);
+
+                while (true)
+                {
+                    int n;
+                    unsafe
+                    {
+                        var span = new ReadOnlySpan<byte>((void*)ptr, (int)chunkLen);
+                        n = WriteSpan(task, file, span, currentOffset);
+                    }
+
+                    if (n == -(int)Errno.EPIPE)
+                    {
+                        task?.PostSignal((int)Signal.SIGPIPE);
+                        return FinalizeWriteResult(n);
+                    }
+
+                    if (n == -(int)Errno.EAGAIN)
+                    {
+                        if ((file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & 0x00000008) != 0 /* RWF_NOWAIT */)
+                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EAGAIN);
+
+                        if (task == null)
+                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EAGAIN);
+
+                        // Linux pipe(7): blocking writes up to PIPE_BUF stay atomic, so a pipe
+                        // writer may need to wait for the whole chunk to fit even though poll(2)
+                        // would already report POLLOUT once any space is available.
+                        var minWritableBytes = chunkLen <= PipeInode.PipeBuf ? (int)chunkLen : 1;
+                        if (await WaitForWrite(file, task, minWritableBytes) == AwaitResult.Interrupted)
+                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.ERESTARTSYS);
+                        continue;
+                    }
+
+                    if (n > 0)
+                    {
+                        totalWritten += n;
+                        currentOffset += n;
+                        iovProcessed += (uint)n;
+                        if (n < chunkLen) return FinalizeWriteResult(totalWritten);
+                        break; // Processed this chunk
+                    }
+
+                    return FinalizeWriteResult(totalWritten > 0 ? totalWritten : n);
+                }
+            }
+        }
+
+        return FinalizeWriteResult(totalWritten);
+    }
+
+    /// <summary>
+    ///     Returns an enumerator over the readable byte segments in [<paramref name="offset" />, <paramref name="offset" />+
+    ///     <paramref name="length" />).
+    ///     Use with <c>foreach</c>; check <see cref="ReadableSegmentEnumerator.Succeeded" /> after the loop.
+    /// </summary>
+    public virtual ReadableSegmentEnumerator GetReadableSegments(LinuxFile? linuxFile, long offset, int length)
+    {
+        if (offset < 0 || length < 0 || Type == InodeType.Directory)
+            return ReadableSegmentEnumerator.Failed;
+        if (length == 0)
+            return ReadableSegmentEnumerator.Empty;
+
+        var fileSize = (long)Size;
+        if (offset > fileSize || length > fileSize - offset)
+            return ReadableSegmentEnumerator.Failed;
+
+        return new ReadableSegmentEnumerator(this, linuxFile, Mapping, offset, length, fileSize);
+    }
+
+    protected int ReadWithPageCache(
+        LinuxFile? linuxFile,
+        Span<byte> buffer,
+        long offset,
+        ReadBackendDelegate backendRead)
+    {
+        if (buffer.Length == 0) return 0;
+        var pageCache = Mapping;
+        if (pageCache == null) return backendRead(linuxFile, buffer, offset);
+        if (offset < 0) return -(int)Errno.EINVAL;
+
+        var total = 0;
+        var cursor = offset;
+        var fileSize = (long)Size;
+        while (total < buffer.Length)
+        {
+            var fileRemaining = fileSize - cursor;
+            if (fileRemaining <= 0) break;
+
+            var pageIndex = (uint)(cursor / LinuxConstants.PageSize);
+            var pageOffset = (int)(cursor & LinuxConstants.PageOffsetMask);
+            var toCopy = (int)Math.Min(Math.Min(buffer.Length - total, LinuxConstants.PageSize - pageOffset),
+                fileRemaining);
+            if (toCopy <= 0) break;
+
+            var (pagePtr, tempFallback) = LoadPageIntoCacheWithFallback(pageCache, linuxFile, pageIndex, fileSize);
+            if (pagePtr == IntPtr.Zero && tempFallback == null)
+                return total > 0 ? total : -(int)Errno.EIO;
+
+            if (tempFallback != null)
+                // OOM fallback: serve directly from temp buffer without caching.
+                tempFallback.AsSpan(pageOffset, toCopy).CopyTo(buffer[total..]);
+            else
+                unsafe
+                {
+                    var src = (byte*)pagePtr + pageOffset;
+                    fixed (byte* dst = &buffer[total])
+                    {
+                        Buffer.MemoryCopy(src, dst, toCopy, toCopy);
+                    }
+                }
+
+            total += toCopy;
+            cursor += toCopy;
+        }
+
+        return total;
+    }
+
+    protected int WriteWithPageCache(
+        LinuxFile? linuxFile,
+        ReadOnlySpan<byte> buffer,
+        long offset,
+        WriteBackendDelegate backendWrite)
+    {
+        if (buffer.Length == 0) return 0;
+        var pageCache = Mapping;
+        if (pageCache == null) return backendWrite(linuxFile, buffer, offset);
+        if (linuxFile == null) return backendWrite(linuxFile, buffer, offset);
+        if (offset < 0) return -(int)Errno.EINVAL;
+
+        var consumed = 0;
+        var cursor = offset;
+        while (consumed < buffer.Length)
+        {
+            var pageIndex = (uint)(cursor / LinuxConstants.PageSize);
+            var pageOffset = (int)(cursor & LinuxConstants.PageOffsetMask);
+            var chunk = Math.Min(buffer.Length - consumed, LinuxConstants.PageSize - pageOffset);
+
+            var pagePtr = EnsurePageInCacheForWrite(pageCache, linuxFile, pageIndex, pageOffset, chunk);
+            if (pagePtr == IntPtr.Zero) return consumed > 0 ? consumed : -(int)Errno.ENOMEM;
+
+            unsafe
+            {
+                fixed (byte* src = &buffer[consumed])
+                {
+                    Buffer.MemoryCopy(src, (byte*)pagePtr + pageOffset, chunk, chunk);
+                }
+            }
+
+            var dirtyRc = SetPageDirty(pageIndex);
+            if (dirtyRc < 0) return consumed > 0 ? consumed : dirtyRc;
+            pageCache.MarkDirty(pageIndex);
+
+            var writeRc = WritePage(linuxFile, new PageIoRequest(pageIndex, cursor, chunk),
+                buffer.Slice(consumed, chunk), false);
+            if (writeRc < 0) return consumed > 0 ? consumed : writeRc;
+
+            consumed += chunk;
+            cursor += chunk;
+        }
+
+        var end = offset + consumed;
+        if (end > (long)Size) Size = (ulong)end;
+        MTime = DateTime.Now;
+        return consumed;
+    }
+
+
+    /// <summary>
+    ///     Loads <paramref name="pageIndex" /> into the page cache if not already present.
+    ///     Returns <c>(ptr, null)</c> on a cache hit or after a successful populate,
+    ///     <c>(Zero, tempPage)</c> when the page was read but could not be cached (OOM or no cache),
+    ///     or <c>(Zero, null)</c> on a hard read error or missing <paramref name="linuxFile" />.
+    /// </summary>
+    internal (IntPtr PagePtr, byte[]? TempFallback) LoadPageIntoCacheWithFallback(
+        AddressSpace? pageCache, LinuxFile? linuxFile, uint pageIndex, long fileSize)
+    {
+        if (pageCache != null)
+        {
+            var pagePtr = pageCache.GetPage(pageIndex);
+            if (pagePtr != IntPtr.Zero) return (pagePtr, null);
+        }
+
+        if (linuxFile == null) return (IntPtr.Zero, null);
+
+        var pageFileOffset = (long)pageIndex * LinuxConstants.PageSize;
+        var pageReadLen = (int)Math.Min(LinuxConstants.PageSize, Math.Max(0, fileSize - pageFileOffset));
+
+        var tempPage = new byte[LinuxConstants.PageSize];
+        tempPage.AsSpan().Clear();
+        if (pageReadLen > 0)
+        {
+            var rc = ReadPage(linuxFile, new PageIoRequest(pageIndex, pageFileOffset, pageReadLen), tempPage);
+            if (rc < 0) return (IntPtr.Zero, null);
+        }
+
+        if (pageCache == null)
+            return (IntPtr.Zero, tempPage); // No cache: return temp buffer directly.
+
+        var populatedPtr = pageCache.GetOrCreatePage(pageIndex, p =>
+        {
+            unsafe
+            {
+                var dst = new Span<byte>((void*)p, LinuxConstants.PageSize);
+                dst.Clear();
+                if (pageReadLen > 0) tempPage.AsSpan(0, pageReadLen).CopyTo(dst);
+            }
+
+            return true;
+        }, out _, true, AllocationClass.PageCache);
+
+        return populatedPtr != IntPtr.Zero ? (populatedPtr, null) : (IntPtr.Zero, tempPage);
+    }
+
+    /// <summary>
+    ///     Ensures the page at <paramref name="pageIndex" /> is present in the page cache and ready
+    ///     for a partial or full write. Performs a read-modify-write pre-fill when needed.
+    ///     Returns <see cref="IntPtr.Zero" /> on OOM or backend read failure.
+    /// </summary>
+    private IntPtr EnsurePageInCacheForWrite(
+        AddressSpace pageCache, LinuxFile linuxFile, uint pageIndex, int pageOffset, int chunk)
+    {
+        var pagePtr = pageCache.GetPage(pageIndex);
+        if (pagePtr != IntPtr.Zero) return pagePtr;
+
+        var pageFileOffset = (long)pageIndex * LinuxConstants.PageSize;
+        var pageReadLen = 0;
+        byte[]? tempPage = null;
+
+        var fullPageWrite = pageOffset == 0 && chunk == LinuxConstants.PageSize;
+        if (!fullPageWrite && pageFileOffset < (long)Size)
+        {
+            tempPage = new byte[LinuxConstants.PageSize];
+            tempPage.AsSpan().Clear();
+            pageReadLen = (int)Math.Min(LinuxConstants.PageSize, (long)Size - pageFileOffset);
+            var rc = ReadPage(linuxFile, new PageIoRequest(pageIndex, pageFileOffset, pageReadLen), tempPage);
+            if (rc < 0) return IntPtr.Zero;
+        }
+
+        var captured = tempPage;
+        var capturedReadLen = pageReadLen;
+        return pageCache.GetOrCreatePage(pageIndex, p =>
+        {
+            unsafe
+            {
+                var dst = new Span<byte>((void*)p, LinuxConstants.PageSize);
+                dst.Clear();
+                if (capturedReadLen > 0) captured!.AsSpan(0, capturedReadLen).CopyTo(dst);
+            }
+
+            return true;
+        }, out _, true, AllocationClass.PageCache);
+    }
+
+    protected virtual int AopsReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
+    {
+        // Explicitly unsupported by default: filesystems must opt in.
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    protected virtual int AopsReadahead(LinuxFile? linuxFile, ReadaheadRequest request)
+    {
+        // Optional optimization hook; default no-op.
+        return 0;
+    }
+
+    protected virtual int AopsWritePage(LinuxFile? linuxFile, PageIoRequest request, ReadOnlySpan<byte> pageBuffer,
+        bool sync)
+    {
+        // Explicitly unsupported by default: filesystems must opt in.
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    protected virtual int AopsWritePages(LinuxFile? linuxFile, WritePagesRequest request)
+    {
+        // Optional batch writeback hook; default no-op.
+        return 0;
+    }
+
+    protected virtual int AopsSetPageDirty(long pageIndex)
+    {
+        // Optional dirty accounting hook for filesystems.
+        return 0;
+    }
+
+    /// <summary>
+    ///     Optional fast path: allow filesystem to provide an externally-owned mapped page.
+    ///     Return false to use regular in-memory page cache allocation + ReadPage fallback.
+    /// </summary>
+    public virtual bool TryAcquireMappedPageHandle(LinuxFile? linuxFile, long pageIndex, long absoluteFileOffset,
+        bool writable, out IPageHandle? pageHandle)
+    {
+        _ = writable;
+        pageHandle = null;
+        return false;
+    }
+
+    public virtual bool TryFlushMappedPage(LinuxFile? linuxFile, long pageIndex)
+    {
+        _ = linuxFile;
+        _ = pageIndex;
+        return false;
+    }
+
+    // Async blocking support
+    public virtual ValueTask<AwaitResult> WaitForRead(LinuxFile linuxFile, FiberTask task)
+    {
+        _ = task;
+        return ValueTask.FromResult(AwaitResult.Completed);
+    }
+
+    public virtual ValueTask<AwaitResult> WaitForWrite(LinuxFile linuxFile, FiberTask task,
+        int minWritableBytes = 1)
+    {
+        _ = minWritableBytes;
+        _ = task;
+        return ValueTask.FromResult(AwaitResult.Completed);
+    }
+
+    /// <summary>
+    ///     Check for readiness. Returns a bitmask of POLL* constants.
+    ///     Default implementation for regular files: Always readable and writable.
+    /// </summary>
+    public virtual short Poll(LinuxFile linuxFile, short events)
+    {
+        // Regular files are always ready for read/write
+        // See Linux: fs/select.c
+        const short POLLIN = 0x0001;
+        const short POLLOUT = 0x0004;
+        short revents = 0;
+        if ((events & POLLIN) != 0) revents |= POLLIN;
+        if ((events & POLLOUT) != 0) revents |= POLLOUT;
+        return revents;
+    }
+
+    /// <summary>
+    ///     Register a callback to be invoked when the file might be ready for the requested events.
+    ///     The callback should be scheduled on the KernelScheduler.
+    ///     Returns true if the wait was successfully registered, false if waiting is not supported or not necessary.
+    /// </summary>
+    public virtual bool RegisterWait(LinuxFile linuxFile, Action callback, short events)
+    {
+        // Default: Do nothing, return false.
+        // For regular files, Poll() returns ready immediately, so we shouldn't be waiting.
+        // If we are waiting on a regular file, it's weird, but we can just invoke callback immediately?
+        // No, if Poll() returned 0 (not ready) for some reason, we would wait.
+        // But for regular files Poll is always ready.
+        return false;
+    }
+
+    /// <summary>
+    ///     Register a callback and return a disposable handle that cancels the wait registration.
+    ///     Default implementation falls back to RegisterWait and returns a no-op handle if accepted.
+    /// </summary>
+    public virtual IDisposable? RegisterWaitHandle(LinuxFile linuxFile, Action callback, short events)
+    {
+        return RegisterWait(linuxFile, callback, events) ? NoopWaitRegistration.Instance : null;
+    }
+
+
+    /// <summary>
+    ///     Handle ioctl requests for this inode. Default implementation returns ENOTTY.
+    /// </summary>
+    public virtual int Ioctl(LinuxFile linuxFile, FiberTask task, uint request, uint arg)
+    {
+        return -(int)Errno.ENOTTY;
+    }
+
+    /// <summary>
+    ///     Handle flock requests for this inode. Default implementation returns ENOSYS.
+    /// </summary>
+    public virtual int Flock(LinuxFile linuxFile, int operation)
+    {
+        return -(int)Errno.ENOSYS;
+    }
+
+    public virtual int SetXAttr(string name, ReadOnlySpan<byte> value, int flags)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int GetXAttr(string name, Span<byte> value)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int ListXAttr(Span<byte> list)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    public virtual int RemoveXAttr(string name)
+    {
+        return -(int)Errno.EOPNOTSUPP;
+    }
+
+    // File operations hooks
+    public virtual void Open(LinuxFile linuxFile)
+    {
+    }
+
+    public virtual void Release(LinuxFile linuxFile)
+    {
+    }
+
+    public virtual void Sync(LinuxFile linuxFile)
+    {
+    }
+
+    // For directories, we need iteration. 
+    public virtual List<DirectoryEntry> GetEntries()
+    {
+        return new List<DirectoryEntry>();
+    }
+
+    protected sealed class NoopWaitRegistration : IDisposable
+    {
+        public static readonly NoopWaitRegistration Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    protected delegate int ReadBackendDelegate(LinuxFile? linuxFile, Span<byte> buffer, long offset);
+
+    protected delegate int WriteBackendDelegate(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset);
+}
+
+public struct DirectoryEntry
+{
+    public string Name;
+    public ulong Ino;
+    public InodeType Type;
+}
+
+public interface IMagicSymlinkInode
+{
+    bool TryResolveLink(out LinuxFile file);
+}
+
+public interface IContextualMagicSymlinkInode
+{
+    bool TryResolveLink(FiberTask task, out LinuxFile file);
+}
+
+public interface IContextualSymlinkInode
+{
+    string Readlink(FiberTask task);
+}
+
+public interface IContextualDirectoryInode
+{
+    Dentry? Lookup(FiberTask task, string name);
+    bool RevalidateCachedChild(FiberTask task, Dentry parent, string name, Dentry cached);
+    List<DirectoryEntry> GetEntries(FiberTask task);
+}
+
+public interface ITaskContextBoundInode
+{
+    void BindTaskContext(LinuxFile linuxFile, FiberTask task);
+}
+
+/// <summary>
+///     A zero-GC enumerator over the readable byte segments of an <see cref="Inode" /> region.
+///     Returned by <see cref="Inode.GetReadableSegments" />; use with <c>foreach</c>.
+///     <para>
+///         Check <see cref="Succeeded" /> after the loop to distinguish a clean EOF from an I/O error.
+///     </para>
+/// </summary>
+/// <example>
+///     <code>
+/// var segments = inode.GetReadableSegments(file, offset, length);
+/// foreach (ReadOnlySpan&lt;byte&gt; chunk in segments)
+///     sink.Write(chunk);
+/// if (!segments.Succeeded) return false;
+/// </code>
+/// </example>
+public ref struct ReadableSegmentEnumerator
+{
+    // Sentinel factory methods — ref structs cannot have static fields of their own type.
+    internal static ReadableSegmentEnumerator Empty => new() { _remaining = 0, Succeeded = true };
+    internal static ReadableSegmentEnumerator Failed => new() { _remaining = 0, Succeeded = false };
+
+    private readonly Inode? _inode;
+    private readonly LinuxFile? _linuxFile;
+    private readonly AddressSpace? _pageCache;
+    private readonly long _fileSize;
+
+    private long _absolute;
+    private int _remaining;
+
+    internal ReadableSegmentEnumerator(
+        Inode inode, LinuxFile? linuxFile, AddressSpace? pageCache,
+        long offset, int length, long fileSize)
+    {
+        _inode = inode;
+        _linuxFile = linuxFile;
+        _pageCache = pageCache;
+        _absolute = offset;
+        _remaining = length;
+        _fileSize = fileSize;
+        Succeeded = true;
+        Current = default;
+    }
+
+    /// <summary>The current byte segment. Valid only inside a <c>foreach</c> body.</summary>
+    public ReadOnlySpan<byte> Current { get; private set; }
+
+    public bool Succeeded { get; private set; }
+
+    /// <summary>Number of bytes successfully yielded so far.</summary>
+    private int TotalBytes { get; set; }
+
+    /// <summary>Enables <c>foreach</c> without boxing — returns <c>this</c>.</summary>
+    public readonly ReadableSegmentEnumerator GetEnumerator()
+    {
+        return this;
+    }
+
+    public bool MoveNext()
+    {
+        if (_remaining <= 0 || !Succeeded)
+            return false;
+
+        var pageIndex = (uint)(_absolute / LinuxConstants.PageSize);
+        var pageOffset = (int)(_absolute & LinuxConstants.PageOffsetMask);
+        var chunk = Math.Min(_remaining, LinuxConstants.PageSize - pageOffset);
+
+        var (pagePtr, tempFallback) =
+            _inode!.LoadPageIntoCacheWithFallback(_pageCache, _linuxFile, pageIndex, _fileSize);
+        if (pagePtr == IntPtr.Zero && tempFallback == null)
+        {
+            Succeeded = false;
+            return false;
+        }
+
+        if (tempFallback != null)
+            Current = tempFallback.AsSpan(pageOffset, chunk);
+        else
+            unsafe
+            {
+                Current = new ReadOnlySpan<byte>((byte*)pagePtr + pageOffset, chunk);
+            }
+
+        _absolute += chunk;
+        _remaining -= chunk;
+        TotalBytes += chunk;
+        return true;
+    }
+}
+
+public class Dentry
+{
+    private static long _nextId;
+    private bool _isMounted;
+
+    public Dentry(string name, Inode? inode, Dentry? parent, SuperBlock sb)
+    {
+        Name = name;
+        Parent = parent;
+        SuperBlock = sb;
+        IsOnLru = true;
+        IsNegative = inode == null;
+        EnsureTrackedBySuperBlock("Dentry.ctor");
+        // Root dentry is always considered hashed in this model.
+        if (parent == null)
+            SetHashedState(true);
+        if (inode != null) BindInode(inode, "Dentry.ctor");
+    }
+
+    public long Id { get; } = Interlocked.Increment(ref _nextId);
+
+    public string Name { get; set; }
+    public Inode? Inode { get; private set; }
+    public Dentry? Parent { get; set; }
+    public SuperBlock SuperBlock { get; set; }
+    public Dictionary<string, Dentry> Children { get; } = [];
+    public int DentryRefCount { get; private set; }
+    public bool IsOnLru { get; private set; }
+    public bool IsTrackedBySuperBlock { get; private set; }
+    public bool IsHashed { get; private set; }
+    public bool IsNegative { get; private set; }
+
+    // Mount point support
+    public bool IsMounted
+    {
+        get => _isMounted;
+        set
+        {
+            if (_isMounted == value) return;
+            _isMounted = value;
+            if (_isMounted)
+                AssertMountedCacheInvariant("Dentry.IsMounted.set-true");
+        }
+    }
+
+    public void Get(string? reason = null)
+    {
+        EnsureTrackedBySuperBlock("Dentry.Get");
+        var before = DentryRefCount;
+        if (before < 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.Get invalid dentry={Name} dentryId={Id} ref={before} reason={reason}");
+            return;
+        }
+
+        DentryRefCount = before + 1;
+        if (before == 0)
+            SuperBlock.NotifyDentryRefAcquired(this);
+        VfsDebugTrace.RecordDentryRefChange(this, "Dentry.Get", before, DentryRefCount, reason);
+    }
+
+    public void Put(string? reason = null)
+    {
+        EnsureTrackedBySuperBlock("Dentry.Put");
+        var before = DentryRefCount;
+        if (before <= 0)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.Put underflow dentry={Name} dentryId={Id} ref={before} reason={reason}");
+            return;
+        }
+
+        DentryRefCount = before - 1;
+        if (DentryRefCount == 0)
+            SuperBlock.NotifyDentryRefReleasedToZero(this);
+        VfsDebugTrace.RecordDentryRefChange(this, "Dentry.Put", before, DentryRefCount, reason);
+    }
+
+    public void Instantiate(Inode inode)
+    {
+        if (Inode != null) throw new InvalidOperationException("Dentry already instantiated");
+        BindInode(inode, "Dentry.Instantiate");
+    }
+
+    public bool TryGetCachedChild(string name, out Dentry cached)
+    {
+        if (Children.TryGetValue(name, out var found))
+        {
+            cached = found;
+            return true;
+        }
+
+        cached = null!;
+        return false;
+    }
+
+    public void CacheChild(Dentry child, string reason)
+    {
+        child.EnsureTrackedBySuperBlock($"{reason}.child-track");
+        child.Parent = this;
+        if (Children.TryGetValue(child.Name, out var replaced) && !ReferenceEquals(replaced, child))
+        {
+            if (replaced.IsMounted)
+            {
+                VfsDebugTrace.FailInvariant(
+                    $"Dentry.CacheChild replacing mounted child parent={Name} child={child.Name} reason={reason}");
+                return;
+            }
+
+            replaced.SetHashedState(false);
+        }
+
+        Children[child.Name] = child;
+        child.SetHashedState(true);
+        child.AssertMountedCacheInvariant($"{reason}.cache-child");
+        VfsDebugTrace.RecordDentryCacheUpdate(this, child, "cache-add", reason);
+    }
+
+    public bool TryUncacheChild(string name, string reason, out Dentry? removed)
+    {
+        if (!Children.TryGetValue(name, out var target))
+        {
+            removed = null;
+            return false;
+        }
+
+        if (target.IsMounted)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.TryUncacheChild mounted child parent={Name} child={name} reason={reason}");
+            removed = null;
+            return false;
+        }
+
+        if (!Children.Remove(name, out removed))
+            return false;
+
+        removed.SetHashedState(false);
+        VfsDebugTrace.RecordDentryCacheUpdate(this, removed, "cache-remove", reason);
+        return true;
+    }
+
+    public int PruneCachedChildren(Predicate<Dentry> shouldRemove, string reason)
+    {
+        var keys = Children
+            .Where(kv => shouldRemove(kv.Value))
+            .Select(kv => kv.Key)
+            .ToList();
+
+        var removedCount = 0;
+        foreach (var key in keys)
+        {
+            if (!Children.TryGetValue(key, out var child))
+                continue;
+
+            if (child.IsMounted)
+            {
+                VfsDebugTrace.FailInvariant(
+                    $"Dentry.PruneCachedChildren mounted child parent={Name} child={child.Name} reason={reason}");
+                continue;
+            }
+
+            if (!Children.Remove(key))
+                continue;
+
+            child.SetHashedState(false);
+            VfsDebugTrace.RecordDentryCacheUpdate(this, child, "cache-clear", reason);
+            removedCount++;
+        }
+
+        return removedCount;
+    }
+
+    public void BindInode(Inode inode, string reason)
+    {
+        if (Inode != null) throw new InvalidOperationException("Dentry already bound");
+        if (!ReferenceEquals(inode.SuperBlock, SuperBlock))
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.BindInode superblock mismatch dentry={Name} dentrySb={SuperBlock.Type?.Name} inodeSb={inode.SuperBlock?.Type?.Name} reason={reason}");
+            return;
+        }
+
+        EnsureTrackedBySuperBlock("Dentry.BindInode");
+        SuperBlock.EnsureInodeTracked(inode);
+        Inode = inode;
+        IsNegative = false;
+        Inode.AttachAliasDentry(this, reason);
+        Inode.AcquireRef(InodeRefKind.KernelInternal, reason);
+        VfsDebugTrace.AssertDentryMembership(this, reason);
+    }
+
+    public bool UnbindInode(string reason)
+    {
+        var inode = Inode;
+        if (inode == null) return false;
+        var detached = inode.DetachAliasDentry(this, reason);
+        Inode = null;
+        IsNegative = true;
+        if (detached)
+            inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
+        return detached;
+    }
+
+    internal void EnsureTrackedBySuperBlock(string reason)
+    {
+        if (IsTrackedBySuperBlock) return;
+        SuperBlock.RegisterDentry(this);
+        if (!IsTrackedBySuperBlock)
+            VfsDebugTrace.FailInvariant($"Dentry track failed dentry={Name} dentryId={Id} reason={reason}");
+    }
+
+    internal void UntrackFromSuperBlock(string reason)
+    {
+        if (!IsTrackedBySuperBlock) return;
+        if (IsMounted)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.UntrackFromSuperBlock mounted dentry={Name} dentryId={Id} reason={reason}");
+            return;
+        }
+
+        SuperBlock.UnregisterDentry(this);
+        if (IsTrackedBySuperBlock)
+            VfsDebugTrace.FailInvariant($"Dentry untrack failed dentry={Name} dentryId={Id} reason={reason}");
+    }
+
+    internal void SetLruState(bool onLru)
+    {
+        IsOnLru = onLru;
+    }
+
+    internal void MarkTrackedBySuperBlock()
+    {
+        IsTrackedBySuperBlock = true;
+    }
+
+    internal void MarkUntrackedBySuperBlock()
+    {
+        if (IsMounted)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.MarkUntrackedBySuperBlock mounted dentry={Name} dentryId={Id}");
+            return;
+        }
+
+        IsTrackedBySuperBlock = false;
+        SetHashedState(false);
+    }
+
+    private void SetHashedState(bool hashed)
+    {
+        if (!hashed && IsMounted)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.SetHashedState unhash mounted dentry={Name} dentryId={Id}");
+            return;
+        }
+
+        IsHashed = hashed;
+        if (hashed)
+            AssertMountedCacheInvariant("Dentry.SetHashedState");
+    }
+
+    private void AssertMountedCacheInvariant(string source)
+    {
+        if (!IsMounted) return;
+        if (!IsHashed)
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry mount invariant unhashed source={source} dentry={Name} dentryId={Id}");
+            return;
+        }
+
+        var parent = Parent;
+        if (parent == null || ReferenceEquals(parent, this))
+        {
+            if (Name == "/")
+                return;
+            VfsDebugTrace.FailInvariant(
+                $"Dentry mount invariant missing-parent source={source} dentry={Name} dentryId={Id}");
+            return;
+        }
+
+        if (!parent.TryGetCachedChild(Name, out var cached) || !ReferenceEquals(cached, this))
+            VfsDebugTrace.FailInvariant(
+                $"Dentry mount invariant parent-cache-miss source={source} parent={parent.Name} child={Name} dentryId={Id}");
+    }
+}
+
+public readonly record struct InodeRefTrace(
+    DateTime TimestampUtc,
+    ulong Ino,
+    InodeType InodeType,
+    string Operation,
+    int RefBefore,
+    int RefAfter,
+    int DentryCount,
+    string? Detail);
+
+public static class VfsDebugTrace
+{
+    private const int MaxTraceEntries = 4096;
+    private static readonly ILogger Logger = Logging.CreateLogger("Fiberish.VFS.RefTrace");
+    private static readonly Lock TraceLock = new();
+    private static readonly Queue<InodeRefTrace> RefTraceQueue = [];
+
+    public static bool Enabled { get; set; } =
+#if VFS_REFTRACE
+        true;
+#else
+        false;
+#endif
+
+    public static bool StrictInvariants { get; set; } =
+#if DEBUG
+        true;
+#else
+        false;
+#endif
+
+    public static IReadOnlyList<InodeRefTrace> SnapshotRefTrace()
+    {
+        lock (TraceLock)
+        {
+            return RefTraceQueue.ToList();
+        }
+    }
+
+    public static void ClearRefTrace()
+    {
+        lock (TraceLock)
+        {
+            RefTraceQueue.Clear();
+        }
+    }
+
+    public static void RecordRefChange(Inode inode, string operation, int before, int after, string? detail)
+    {
+        var entry = new InodeRefTrace(
+            DateTime.UtcNow,
+            inode.Ino,
+            inode.Type,
+            operation,
+            before,
+            after,
+            inode.Dentries.Count,
+            detail);
+        lock (TraceLock)
+        {
+            RefTraceQueue.Enqueue(entry);
+            while (RefTraceQueue.Count > MaxTraceEntries)
+                RefTraceQueue.Dequeue();
+        }
+
+        if (Enabled)
+            Logger.LogDebug(
+                "[VFS-Ref] op={Operation} ino={Ino} type={Type} ref:{Before}->{After} dentries={DentryCount} detail={Detail}",
+                operation, inode.Ino, inode.Type, before, after, inode.Dentries.Count, detail ?? "");
+    }
+
+    public static void RecordDentryBinding(Inode inode, Dentry dentry, string operation, string reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-Dentry] op={Operation} reason={Reason} ino={Ino} dentry={Name} dentryId={DentryId} parent={Parent} dentries={DentryCount}",
+            operation, reason, inode.Ino, dentry.Name, dentry.Id, dentry.Parent?.Name ?? "<null>",
+            inode.Dentries.Count);
+    }
+
+    public static void RecordDentryRefChange(Dentry dentry, string operation, int before, int after, string? reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-DentryRef] op={Operation} dentry={Name} dentryId={DentryId} ref:{Before}->{After} lru={Lru} reason={Reason}",
+            operation, dentry.Name, dentry.Id, before, after, dentry.IsOnLru, reason ?? "");
+    }
+
+    public static void RecordDentryCacheUpdate(Dentry parent, Dentry child, string operation, string reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-Dcache] op={Operation} reason={Reason} parent={ParentName} parentId={ParentId} child={ChildName} childId={ChildId}",
+            operation, reason, parent.Name, parent.Id, child.Name, child.Id);
+    }
+
+    public static void RecordStatNlink(Inode inode, string source, uint nlink)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-StatNlink] source={Source} ino={Ino} type={Type} nlink={Nlink} ref={RefCount} dentries={DentryCount}",
+            source, inode.Ino, inode.Type, nlink, inode.RefCount, inode.Dentries.Count);
+    }
+
+    public static void RecordLinkChange(Inode inode, string operation, int before, int after, string? reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-Link] op={Operation} ino={Ino} type={Type} nlink:{Before}->{After} ref={RefCount} dentries={DentryCount} reason={Reason}",
+            operation, inode.Ino, inode.Type, before, after, inode.RefCount, inode.Dentries.Count, reason ?? "");
+    }
+
+    public static void RecordCacheEvict(Inode inode, string operation, string? reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-CacheEvict] op={Operation} ino={Ino} type={Type} nlink={Nlink} ref={RefCount} reason={Reason}",
+            operation, inode.Ino, inode.Type, inode.LinkCount, inode.RefCount, reason ?? "");
+    }
+
+    public static void RecordFinalize(Inode inode, string operation, string? reason)
+    {
+        if (!Enabled) return;
+        Logger.LogDebug(
+            "[VFS-Finalize] op={Operation} ino={Ino} type={Type} nlink={Nlink} ref={RefCount} reason={Reason}",
+            operation, inode.Ino, inode.Type, inode.LinkCount, inode.RefCount, reason ?? "");
+    }
+
+    public static void AssertDentryMembership(Dentry dentry, string source)
+    {
+        var inode = dentry.Inode;
+        if (inode == null) return;
+        if (inode.Dentries.Contains(dentry)) return;
+        FailInvariant(
+            $"Dentry membership invariant broken source={source} dentry={dentry.Name} inode={inode.Ino} dentryId={dentry.Id}");
+    }
+
+    public static void FailInvariant(string message)
+    {
+        Logger.LogError("[VFS-Invariant] {Message}", message);
+        if (StrictInvariants)
+            throw new InvalidOperationException(message);
+    }
+}
+
+public class LinuxFile
+{
+    public enum ReferenceKind
+    {
+        Normal = 0,
+        MmapHold = 1
+    }
+
+    private int _refCount = 1;
+
+    public LinuxFile(Dentry dentry, FileFlags flags, Mount mount, ReferenceKind referenceKind = ReferenceKind.Normal,
+        Inode? openedInode = null)
+    {
+        Dentry = dentry;
+        OpenedInode = openedInode ?? dentry.Inode;
+        Flags = flags;
+        Mount = mount; // The mount this file was opened through
+        Kind = referenceKind;
+        Dentry.Get("LinuxFile.ctor");
+        var refKind = referenceKind == ReferenceKind.MmapHold ? InodeRefKind.FileMmap : InodeRefKind.FileOpen;
+        OpenedInode?.AcquireRef(refKind, "LinuxFile.ctor");
+        OpenedInode?.Open(this);
+        // Note: Mount reference is managed by caller if provided
+    }
+
+    public Dentry Dentry { get; set; }
+    public Inode? OpenedInode { get; }
+    public long Position { get; set; }
+    public FileFlags Flags { get; set; }
+    public Mount Mount { get; set; }
+    public object? PrivateData { get; set; }
+    public bool IsTmpFile { get; set; }
+    public ReferenceKind Kind { get; }
+
+    /// <summary>
+    ///     Check if write operation is allowed (mount read-only check).
+    ///     Similar to Linux kernel's mnt_want_write().
+    /// </summary>
+    public int WantWrite()
+    {
+        // Check file flags first
+        var accessMode = (int)Flags & 3; // O_ACCMODE
+        if (accessMode == 0) // O_RDONLY
+            return -(int)Errno.EBADF;
+
+        // Check mount read-only
+        if (Mount != null && Mount.IsReadOnly)
+            return -(int)Errno.EROFS;
+
+        return 0;
+    }
+
+    /// <summary>
+    ///     Increment the reference count (used by dup, SCM_RIGHTS, etc.).
+    /// </summary>
+    public void Get()
+    {
+        Interlocked.Increment(ref _refCount);
+    }
+
+    public virtual void Close()
+    {
+        if (Interlocked.Decrement(ref _refCount) > 0) return;
+
+        if (IsTmpFile && Dentry.Parent?.Inode != null)
+            try
+            {
+                Dentry.Parent.Inode.Unlink(Dentry.Name);
+            }
+            catch
+            {
+                // Ignore cleanup errors
+            }
+
+        OpenedInode?.Release(this);
+        var refKind = Kind == ReferenceKind.MmapHold ? InodeRefKind.FileMmap : InodeRefKind.FileOpen;
+        OpenedInode?.ReleaseRef(refKind, "LinuxFile.Close");
+        Dentry.Put("LinuxFile.Close");
+        // Note: Mount reference is not released here as it's typically
+        // managed by the filesystem/superblock lifecycle
+    }
+
+    public string GetBestEffortPath()
+    {
+        var guestPath = TryBuildGuestPath(Dentry, Mount, out var builtGuestPath)
+            ? builtGuestPath
+            : Dentry?.Name ?? "<unknown>";
+
+        if (Dentry?.SuperBlock is HostSuperBlock hostSb && hostSb.TryGetPathForDentry(Dentry, out var hostPath))
+            return $"{guestPath} (host:{hostPath})";
+
+        if (OpenedInode is HostInode hostInode)
+            return $"{guestPath} (host:{hostInode.HostPath})";
+
+        return guestPath;
+    }
+
+    private static bool TryBuildGuestPath(Dentry? dentry, Mount? mount, out string path)
+    {
+        path = string.Empty;
+        if (dentry == null)
+            return false;
+
+        var components = new List<string>();
+        var currentDentry = dentry;
+        var currentMount = mount;
+
+        while (true)
+        {
+            if (currentMount != null && ReferenceEquals(currentDentry, currentMount.Root))
+            {
+                if (currentMount.Parent == null || currentMount.MountPoint == null)
+                    break;
+
+                currentDentry = currentMount.MountPoint;
+                currentMount = currentMount.Parent;
+                continue;
+            }
+
+            if (currentDentry.Parent == null || ReferenceEquals(currentDentry.Parent, currentDentry))
+                break;
+
+            if (!string.IsNullOrEmpty(currentDentry.Name) && currentDentry.Name != "/")
+                components.Add(currentDentry.Name);
+
+            currentDentry = currentDentry.Parent;
+        }
+
+        components.Reverse();
+        path = components.Count == 0 ? "/" : "/" + string.Join("/", components);
+        return true;
+    }
+}
+
+public struct DCacheKey(ulong parentIno, string name) : IEquatable<DCacheKey>
+{
+    public ulong ParentIno = parentIno;
+    public string Name = name;
+
+    public readonly bool Equals(DCacheKey other)
+    {
+        return ParentIno == other.ParentIno && Name == other.Name;
+    }
+
+    public override bool Equals(object? obj)
+    {
+        return obj is DCacheKey other && Equals(other);
+    }
+
+    public readonly override int GetHashCode()
+    {
+        return HashCode.Combine(ParentIno, Name);
+    }
+
+    public static bool operator ==(DCacheKey left, DCacheKey right)
+    {
+        return left.Equals(right);
+    }
+
+    public static bool operator !=(DCacheKey left, DCacheKey right)
+    {
+        return !(left == right);
+    }
+}
