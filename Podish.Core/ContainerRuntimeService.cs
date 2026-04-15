@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
 using Fiberish.Core;
@@ -34,9 +36,12 @@ public sealed class ContainerRunRequest
     public string[] Volumes { get; init; } = Array.Empty<string>();
     public string[] GuestEnvs { get; init; } = Array.Empty<string>();
     public string[] DnsServers { get; init; } = Array.Empty<string>();
+    public string? User { get; init; }
+    public bool RootfsMode { get; init; }
     public bool UseTty { get; init; }
     public bool Strace { get; init; }
     public bool UseOverlay { get; init; }
+    public ContainerFileSystemBackend FileSystemBackend { get; init; } = ContainerFileSystemBackend.Hostfs;
     public required string ContainerId { get; init; }
     public required string Image { get; init; }
     public required string ContainerDir { get; init; }
@@ -56,6 +61,15 @@ public sealed class ContainerRunRequest
     public ushort? TerminalRows { get; init; }
     public ushort? TerminalCols { get; init; }
     public Action<KernelRuntime, KernelScheduler, UTSNamespace?, int>? ConfigureVirtualDaemons { get; init; }
+}
+
+public enum ContainerFileSystemBackend
+{
+    Hostfs,
+    Tmpfs,
+    Silkfs,
+    OverlayTmpfs,
+    OverlaySilkfs
 }
 
 public sealed class ContainerRuntimeService
@@ -82,8 +96,7 @@ public sealed class ContainerRuntimeService
     public async Task<int> RunAsync(ContainerRunRequest request)
     {
         await Task.CompletedTask;
-        using var _externalPageScope = ExternalPageManager.BeginIsolatedScope();
-        using var _globalPageCacheScope = GlobalAddressSpaceCacheManager.BeginIsolatedScope();
+        using var memoryContext = new MemoryRuntimeContext();
 
         var scheduler = new KernelScheduler();
         scheduler.LoggerFactory = _loggerFactory;
@@ -214,9 +227,11 @@ public sealed class ContainerRuntimeService
             }
 
             if (request.MemoryQuotaBytes.HasValue)
-                ExternalPageManager.MemoryQuotaBytes = request.MemoryQuotaBytes.Value;
+                memoryContext.MemoryQuotaBytes = request.MemoryQuotaBytes.Value;
 
-            runtime = KernelRuntime.BootstrapBare(request.Strace, ttyDiag);
+            runtime = KernelRuntime.BootstrapBare(request.Strace, ttyDiag, memoryContext);
+            scheduler.Runtime = runtime;
+            runtime.EnableGuestStatsCollection = !string.IsNullOrWhiteSpace(request.GuestStatsExportDir);
 
             if (effectiveNetworkMode == NetworkMode.Private)
                 networkBackend = new PrivateNetworkBackend(new DummySwitch());
@@ -237,7 +252,12 @@ public sealed class ContainerRuntimeService
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
-            if (request.UseOverlay)
+            var fsBackend = request.RootFileSystemFactory != null
+                ? ContainerFileSystemBackend.Hostfs
+                : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
+                    ? ContainerFileSystemBackend.OverlaySilkfs
+                    : request.FileSystemBackend;
+            if (fsBackend is ContainerFileSystemBackend.OverlaySilkfs or ContainerFileSystemBackend.OverlayTmpfs)
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                         out var layerProvider,
@@ -251,15 +271,9 @@ public sealed class ContainerRuntimeService
                 }
 
                 using var _ = layerProvider;
-                var silkUpperStore = Path.Combine(request.ContainerDir, "silk-upper");
-                Directory.CreateDirectory(silkUpperStore);
-                var silkType = FileSystemRegistry.Get("silkfs")
-                               ?? throw new InvalidOperationException("silkfs is not registered");
                 var overlayType = FileSystemRegistry.Get("overlay")
                                   ?? throw new InvalidOperationException("overlay is not registered");
-
-                var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers)
-                    .ReadSuper(silkType, 0, silkUpperStore, null);
+                var (upperSb, upperDirName) = CreateOverlayUpper(runtime, request, fsBackend);
                 var overlaySb = overlayType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(overlayType, 0,
                     "root_overlay",
                     new OverlayMountOptions
@@ -271,7 +285,7 @@ public sealed class ContainerRuntimeService
                 {
                     Source = "overlay",
                     FsType = "overlay",
-                    Options = "rw,relatime,lowerdir=/,upperdir=/silk-upper,workdir=/work"
+                    Options = $"rw,relatime,lowerdir=/,upperdir=/{upperDirName},workdir=/work"
                 });
                 runtime.Syscalls.MountStandardDev(ttyDiag);
                 runtime.Syscalls.MountStandardProc();
@@ -288,6 +302,12 @@ public sealed class ContainerRuntimeService
                 {
                     rootSb = request.RootFileSystemFactory(runtime.DeviceNumbers);
                     fsType = rootSb.Type?.Name ?? "tmpfs";
+                    source = request.RootfsPath;
+                }
+                else if (fsBackend is ContainerFileSystemBackend.Tmpfs or ContainerFileSystemBackend.Silkfs)
+                {
+                    rootSb = CreateMaterializedImageRoot(runtime, request, fsBackend);
+                    fsType = rootSb.Type?.Name ?? fsBackend.ToString().ToLowerInvariant();
                     source = request.RootfsPath;
                 }
                 else
@@ -345,43 +365,67 @@ public sealed class ContainerRuntimeService
 
             try
             {
-                if (!string.IsNullOrWhiteSpace(request.Hostname))
+                _logger.LogInformation("Building hidden config tmpfs for generated network configuration.");
+                var configMountHandle = new MountFile(runtime.Syscalls.CreateDetachedTmpfsMount("podish-config"));
+                var configMount = configMountHandle.Mount;
+                try
                 {
-                    _logger.LogInformation("Mounting generated hostname at /etc/hostname via detached tmpfs");
-                    runtime.Syscalls.MountDetachedTmpfsFile(
-                        "/etc/hostname",
-                        "hostname",
-                        Encoding.UTF8.GetBytes(BuildHostnameFileContent(request.Hostname)));
-                }
+                    if (!string.IsNullOrWhiteSpace(request.Hostname))
+                    {
+                        runtime.Syscalls.WriteFileInDetachedMount(
+                            configMount!,
+                            "hostname",
+                            Encoding.UTF8.GetBytes(BuildHostnameFileContent(request.Hostname)));
+                    }
 
-                if (!string.IsNullOrWhiteSpace(request.Hostname))
+                    if (!string.IsNullOrWhiteSpace(request.Hostname))
+                    {
+                        runtime.Syscalls.WriteFileInDetachedMount(
+                            configMount!,
+                            "hosts",
+                            Encoding.UTF8.GetBytes(BuildHostsFileContent(request.Hostname, request.ContainerName)));
+                    }
+
+                    var resolvConf = BuildResolvConfContent(request.DnsServers);
+                    runtime.Syscalls.WriteFileInDetachedMount(
+                        configMount!,
+                        "resolv.conf",
+                        Encoding.UTF8.GetBytes(resolvConf));
+
+                    _logger.LogInformation("Bind-mounting generated network config into /etc/*.");
+                    if (!string.IsNullOrWhiteSpace(request.Hostname))
+                        runtime.Syscalls.BindMountSubtree(configMount!, "hostname", "/etc/hostname");
+
+                    if (!string.IsNullOrWhiteSpace(request.Hostname))
+                        runtime.Syscalls.BindMountSubtree(configMount!, "hosts", "/etc/hosts");
+
+                    runtime.Syscalls.BindMountSubtree(configMount!, "resolv.conf", "/etc/resolv.conf");
+                }
+                finally
                 {
-                    _logger.LogInformation("Mounting generated hosts file at /etc/hosts via detached tmpfs");
-                    runtime.Syscalls.MountDetachedTmpfsFile(
-                        "/etc/hosts",
-                        "hosts",
-                        Encoding.UTF8.GetBytes(BuildHostsFileContent(request.Hostname, request.ContainerName)));
+                    configMountHandle.Close();
                 }
-
-                var resolvConf = BuildResolvConfContent(request.DnsServers);
-                _logger.LogInformation("Mounting generated DNS configuration at /etc/resolv.conf via detached tmpfs");
-                runtime.Syscalls.MountDetachedTmpfsFile(
-                    "/etc/resolv.conf",
-                    "resolv.conf",
-                    Encoding.UTF8.GetBytes(resolvConf));
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to mount DNS configuration. Network resolution may not work.");
+                _logger.LogWarning(ex, "Failed to build and bind generated container network configuration files.");
             }
 
             var fullArgs = new[] { actualExe }.Concat(request.ExeArgs).ToArray();
 
+            startupPhase = "resolve-user";
+            var requestedUser = string.IsNullOrWhiteSpace(request.User)
+                ? request.RootfsMode
+                    ? null
+                    : ContainerUserResolver.TryReadImageConfigUser(request.RootfsPath)
+                : request.User;
+            var resolvedCredentials = ContainerUserResolver.Resolve(runtime.Syscalls, requestedUser);
+
             var finalEnvs = new List<string>
             {
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "HOME=/root",
-                "USER=root"
+                $"HOME={resolvedCredentials.HomeDirectory}",
+                $"USER={resolvedCredentials.UserName}"
             };
             if (request.UseTty)
                 finalEnvs.Add("TERM=xterm");
@@ -420,7 +464,12 @@ public sealed class ContainerRuntimeService
             startupPhase = "load-init";
             var mainTask = ProcessFactory.CreateInitProcess(runtime, loc.Dentry!, guestPathResolved, fullArgs,
                 finalEnvs.ToArray(),
-                scheduler, ttyDiag, loc.Mount!, uts, engineInitProc?.TGID ?? 0);
+                scheduler, ttyDiag, loc.Mount!, uts, engineInitProc?.TGID ?? 0, proc =>
+                    Fiberish.Auth.Cred.CredentialService.InitializeCredentials(
+                        proc,
+                        resolvedCredentials.Uid,
+                        resolvedCredentials.Gid,
+                        resolvedCredentials.SupplementaryGroups));
             if (request.EnablePulseServer || request.EnableWaylandServer)
                 request.ConfigureVirtualDaemons?.Invoke(runtime, scheduler, uts, mainTask.Process.TGID);
             initProcessStarted = true;
@@ -467,7 +516,9 @@ public sealed class ContainerRuntimeService
                 "Scheduler run returned containerId={ContainerId} mainExited={MainExited}",
                 request.ContainerId, mainTask.Exited);
 
-            TryExportGuestStats(runtime.Engine, request);
+            TryExportGuestStats(runtime, request);
+            runtime.Engine.Dispose();
+            runtime.Dispose();
 
             if (!mainTask.Exited)
             {
@@ -486,8 +537,6 @@ public sealed class ContainerRuntimeService
                 mainTask.ExitStatus));
             if (ShouldPrintHandlerProfile())
                 PrintHandlerProfile(runtime.Engine);
-            if (ShouldPrintJccProfile())
-                PrintJccProfile(runtime.Engine);
             return mainTask.ExitStatus;
         }
         catch (OutOfMemoryException ex)
@@ -502,6 +551,14 @@ public sealed class ContainerRuntimeService
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image, 1, message));
             return 1;
+        }
+        catch (ContainerConfigurationException ex)
+        {
+            _logger.LogWarning(ex, "Container configuration failed during startup phase {Phase}", startupPhase);
+            Console.Error.WriteLine($"[Podish Config] {ex.Message}");
+            request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
+                request.Image, 125, ex.Message));
+            return 125;
         }
         catch (Exception ex)
         {
@@ -613,6 +670,68 @@ public sealed class ContainerRuntimeService
 
             _logger.LogDebug("Container teardown finished containerId={ContainerId}", request.ContainerId);
         }
+    }
+
+    private static (SuperBlock Upper, string UpperDirName) CreateOverlayUpper(KernelRuntime runtime,
+        ContainerRunRequest request, ContainerFileSystemBackend backend)
+    {
+        return backend switch
+        {
+            ContainerFileSystemBackend.OverlaySilkfs => CreateOverlaySilkUpper(runtime, request),
+            ContainerFileSystemBackend.OverlayTmpfs => CreateOverlayTmpfsUpper(runtime),
+            _ => throw new InvalidOperationException($"unsupported overlay backend: {backend}")
+        };
+    }
+
+    private static (SuperBlock Upper, string UpperDirName) CreateOverlaySilkUpper(KernelRuntime runtime,
+        ContainerRunRequest request)
+    {
+        var silkUpperStore = Path.Combine(request.ContainerDir, "silk-upper");
+        Directory.CreateDirectory(silkUpperStore);
+        var silkType = FileSystemRegistry.Get("silkfs")
+                       ?? throw new InvalidOperationException("silkfs is not registered");
+        var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(silkType, 0, silkUpperStore, null);
+        return (upperSb, "silk-upper");
+    }
+
+    private static (SuperBlock Upper, string UpperDirName) CreateOverlayTmpfsUpper(KernelRuntime runtime)
+    {
+        var tmpfsType = FileSystemRegistry.Get("tmpfs")
+                        ?? throw new InvalidOperationException("tmpfs is not registered");
+        var upperSb = tmpfsType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(tmpfsType, 0, "tmpfs-upper", null);
+        return (upperSb, "tmpfs-upper");
+    }
+
+    private static SuperBlock CreateMaterializedImageRoot(KernelRuntime runtime, ContainerRunRequest request,
+        ContainerFileSystemBackend backend)
+    {
+        var archiveService = new ImageArchiveService(Directory.GetCurrentDirectory());
+        using var rootTar = new MemoryStream();
+        archiveService.ExportImageRootToStream(request.RootfsPath, rootTar);
+        rootTar.Position = 0;
+
+        return backend switch
+        {
+            ContainerFileSystemBackend.Tmpfs => MaterializeRootFromTar(runtime, rootTar, "tmpfs", "image-tmpfs-root"),
+            ContainerFileSystemBackend.Silkfs => MaterializeRootFromTar(runtime, rootTar, "silkfs",
+                PrepareSilkRootStore(request)),
+            _ => throw new InvalidOperationException($"unsupported materialized image backend: {backend}")
+        };
+    }
+
+    private static SuperBlock MaterializeRootFromTar(KernelRuntime runtime, Stream tarStream, string fsTypeName,
+        string sourceName)
+    {
+        var fsType = FileSystemRegistry.Get(fsTypeName)
+                     ?? throw new InvalidOperationException($"{fsTypeName} is not registered");
+        return RootfsArchiveLoader.LoadFromTar(tarStream, runtime.DeviceNumbers, fsType, sourceName);
+    }
+
+    private static string PrepareSilkRootStore(ContainerRunRequest request)
+    {
+        var silkRootStore = Path.Combine(request.ContainerDir, "silk-root");
+        Directory.CreateDirectory(silkRootStore);
+        return silkRootStore;
     }
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
@@ -765,6 +884,12 @@ public sealed class ContainerRuntimeService
 
     private string BuildResolvConfContent(string[] dnsServers)
     {
+        return BuildResolvConfContent(dnsServers, ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
+    }
+
+    internal string BuildResolvConfContent(string[] dnsServers, IEnumerable<string> hostResolvConfLines,
+        IEnumerable<string> interfaceDnsServers)
+    {
         var sb = new StringBuilder();
         sb.AppendLine("# Generated by Podish");
 
@@ -775,48 +900,169 @@ public sealed class ContainerRuntimeService
         }
         else
         {
-            var hostResolvConf = "/etc/resolv.conf";
-            var definedNameservers = 0;
-            if (File.Exists(hostResolvConf))
-                try
-                {
-                    var lines = File.ReadAllLines(hostResolvConf);
-                    foreach (var line in lines)
-                        if (line.TrimStart().StartsWith("nameserver "))
-                        {
-                            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                            if (parts.Length > 1)
-                            {
-                                var ip = parts[1];
-                                if (ip.StartsWith("127."))
-                                {
-                                    _logger.LogInformation(
-                                        "Host DNS is local loopback ({IP}). Falling back to 8.8.8.8 for guest.", ip);
-                                    sb.AppendLine("nameserver 8.8.8.8");
-                                }
-                                else
-                                {
-                                    sb.AppendLine($"nameserver {ip}");
-                                }
+            var passthroughLines = new List<string>();
+            var resolvConfNameservers = ParseHostResolvConf(hostResolvConfLines, passthroughLines);
+            var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers);
 
-                                definedNameservers++;
-                            }
-                        }
-                        else
-                        {
-                            sb.AppendLine(line);
-                        }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to read host /etc/resolv.conf");
-                }
+            foreach (var hostDnsServer in hostDnsServers)
+                sb.AppendLine($"nameserver {hostDnsServer}");
 
-            if (definedNameservers == 0)
+            foreach (var line in passthroughLines)
+                sb.AppendLine(line);
+
+            if (hostDnsServers.Count == 0)
+            {
+                _logger.LogWarning("Falling back to public DNS because host DNS servers could not be resolved.");
                 sb.AppendLine("nameserver 8.8.8.8");
+            }
         }
 
         return sb.ToString();
+    }
+
+    private IEnumerable<string> ReadHostResolvConfLines()
+    {
+        var hostResolvConf = "/etc/resolv.conf";
+
+        if (!File.Exists(hostResolvConf))
+            return [];
+
+        try
+        {
+            return File.ReadLines(hostResolvConf).ToArray();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to read host /etc/resolv.conf");
+            return [];
+        }
+    }
+
+    private static List<string> ParseHostResolvConf(IEnumerable<string> lines, List<string> passthroughLines)
+    {
+        var nameservers = new List<string>();
+        foreach (var line in lines)
+        {
+            var trimmed = line.Trim();
+            if (trimmed.StartsWith("nameserver ", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length > 1)
+                    nameservers.Add(parts[1]);
+                continue;
+            }
+
+            passthroughLines.Add(line);
+        }
+
+        return nameservers;
+    }
+
+    private List<string> GetHostDnsServers(IEnumerable<string> interfaceDnsServers, IEnumerable<string> resolvConfNameservers)
+    {
+        var servers = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var address in GetApplePlatformDnsServers())
+            AddDnsServer(servers, seen, address);
+
+        foreach (var address in interfaceDnsServers)
+            AddDnsServer(servers, seen, address);
+
+        foreach (var address in resolvConfNameservers)
+            AddDnsServer(servers, seen, address);
+
+        return servers;
+    }
+
+    private IEnumerable<string> GetApplePlatformDnsServers()
+    {
+        if (!OperatingSystem.IsIOS())
+            return [];
+
+        try
+        {
+            return AppleResolverNative.GetDnsServers();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to query iOS resolver DNS servers from libresolv.");
+            return [];
+        }
+    }
+
+    private IEnumerable<string> GetHostDnsServersFromNetworkInterfaces()
+    {
+        if (OperatingSystem.IsBrowser())
+            yield break;
+
+        NetworkInterface[] interfaces;
+        try
+        {
+            interfaces = NetworkInterface.GetAllNetworkInterfaces();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to enumerate host network interfaces for DNS discovery.");
+            yield break;
+        }
+
+        foreach (var networkInterface in interfaces)
+        {
+            if (networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                networkInterface.OperationalStatus != OperationalStatus.Up)
+                continue;
+
+            IPInterfaceProperties properties;
+            try
+            {
+                properties = networkInterface.GetIPProperties();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to inspect network interface {Name} for DNS discovery.",
+                    networkInterface.Name);
+                continue;
+            }
+
+            foreach (var dnsAddress in properties.DnsAddresses)
+                if (TryNormalizeDnsServer(dnsAddress, out var normalized))
+                    yield return normalized;
+        }
+    }
+
+    private static void AddDnsServer(ICollection<string> servers, ISet<string> seen, string candidate)
+    {
+        if (!TryNormalizeDnsServer(candidate, out var normalized) || !seen.Add(normalized))
+            return;
+
+        servers.Add(normalized);
+    }
+
+    private static bool TryNormalizeDnsServer(string candidate, out string normalized)
+    {
+        normalized = string.Empty;
+        if (!IPAddress.TryParse(candidate, out var address))
+            return false;
+
+        return TryNormalizeDnsServer(address, out normalized);
+    }
+
+    private static bool TryNormalizeDnsServer(IPAddress address, out string normalized)
+    {
+        normalized = string.Empty;
+
+        if (IPAddress.IsLoopback(address) ||
+            address.Equals(IPAddress.Any) ||
+            address.Equals(IPAddress.None) ||
+            address.Equals(IPAddress.IPv6Any) ||
+            address.IsIPv6LinkLocal ||
+            address.IsIPv6Multicast ||
+            address.IsIPv6SiteLocal)
+            return false;
+
+        normalized = address.ToString();
+        return true;
     }
 
     private static string BuildHostnameFileContent(string hostname)
@@ -878,12 +1124,6 @@ public sealed class ContainerRuntimeService
         return !string.IsNullOrWhiteSpace(value) && value != "0";
     }
 
-    private static bool ShouldPrintJccProfile()
-    {
-        var value = Environment.GetEnvironmentVariable("PODISH_JCC_PROFILE");
-        return !string.IsNullOrWhiteSpace(value) && value != "0";
-    }
-
     private static void PrintHandlerProfile(Engine engine)
     {
         var stats = engine.GetHandlerProfileStats()
@@ -899,25 +1139,9 @@ public sealed class ContainerRuntimeService
         Console.Error.WriteLine("[Podish.HandlerProfile.End]");
     }
 
-    private static void PrintJccProfile(Engine engine)
+    private void TryExportGuestStats(KernelRuntime runtime, ContainerRunRequest request)
     {
-        var stats = engine.GetJccProfileStats()
-            .Where(static x => x.Taken != 0 || x.NotTaken != 0 || x.CacheHit != 0 || x.CacheMiss != 0)
-            .OrderByDescending(static x => x.Taken + x.NotTaken)
-            .ToArray();
-        var imageBase = engine.GetNativeImageBase();
-
-        Console.Error.WriteLine("[Podish.JccProfile.Begin]");
-        Console.Error.WriteLine($"base\t0x{imageBase.ToInt64():x}");
-        foreach (var stat in stats)
-            Console.Error.WriteLine(
-                $"{stat.Taken}\t{stat.NotTaken}\t{stat.CacheHit}\t{stat.CacheMiss}\t0x{stat.Handler.ToInt64():x}");
-
-        Console.Error.WriteLine("[Podish.JccProfile.End]");
-    }
-
-    private void TryExportGuestStats(Engine engine, ContainerRunRequest request)
-    {
+        var engine = runtime.Engine;
         if (string.IsNullOrWhiteSpace(request.GuestStatsExportDir))
             return;
 
@@ -933,7 +1157,7 @@ public sealed class ContainerRuntimeService
             if (!skipBlocksDump)
             {
                 using var fs = File.Create(blocksPath);
-                engine.DumpBlocks(fs);
+                runtime.DumpAllBlocks(fs);
             }
 
             var nativeStats = engine.DumpStats();
@@ -945,16 +1169,6 @@ public sealed class ContainerRuntimeService
                     $"0x{x.Handler.ToInt64():x}",
                     x.ExecCount))
                 .ToArray();
-            var jccProfile = engine.GetJccProfileStats()
-                .Where(static x => x.Taken != 0 || x.NotTaken != 0 || x.CacheHit != 0 || x.CacheMiss != 0)
-                .OrderByDescending(static x => x.Taken + x.NotTaken)
-                .Select(static x => new GuestStatsJccProfileEntry(
-                    $"0x{x.Handler.ToInt64():x}",
-                    x.Taken,
-                    x.NotTaken,
-                    x.CacheHit,
-                    x.CacheMiss))
-                .ToArray();
 
             var summary = new GuestStatsSummary(
                 1,
@@ -965,7 +1179,6 @@ public sealed class ContainerRuntimeService
                 nativeStats,
                 GuestStatsBlockStats.FromSnapshot(blockStats),
                 handlerProfile,
-                jccProfile,
                 new GuestStatsFiles("blocks.bin"));
 
             var summaryPath = Path.Combine(exportDir, "summary.json");
@@ -1044,10 +1257,17 @@ public sealed class ContainerRuntimeService
 
                 var start = entry.DataOffset + offset;
                 if (start < 0 || start >= stream.Length)
-                    return true;
+                    return false;
 
                 stream.Seek(start, SeekOrigin.Begin);
-                bytesRead = stream.Read(buffer[..maxReadable]);
+                while (bytesRead < maxReadable)
+                {
+                    var n = stream.Read(buffer[bytesRead..maxReadable]);
+                    if (n <= 0)
+                        return false;
+                    bytesRead += n;
+                }
+
                 return true;
             }
         }

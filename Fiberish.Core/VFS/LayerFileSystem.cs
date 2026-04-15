@@ -1,3 +1,5 @@
+using System.Buffers;
+
 using Fiberish.Memory;
 using Fiberish.Native;
 
@@ -5,7 +7,8 @@ namespace Fiberish.VFS;
 
 public class LayerFileSystem : FileSystem
 {
-    public LayerFileSystem(DeviceNumberManager? devManager = null) : base(devManager)
+    public LayerFileSystem(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext)
     {
         Name = "layerfs";
     }
@@ -25,8 +28,9 @@ public class LayerFileSystem : FileSystem
         }
 
         var contentProvider = options.ContentProvider ?? new InMemoryLayerContentProvider();
-        var sb = new LayerSuperBlock(fsType, index, contentProvider, DevManager, options.MinimumReadAheadBytes);
-        sb.Root = new Dentry("/", sb.GetOrCreateInode("/"), null, sb);
+        var sb = new LayerSuperBlock(fsType, index, contentProvider, DevManager, MemoryContext,
+            options.MinimumReadAheadBytes);
+        sb.Root = new Dentry(FsName.Empty, sb.GetOrCreateInode("/"), null, sb);
         sb.Root.Parent = sb.Root;
         return sb;
     }
@@ -65,6 +69,7 @@ public sealed class InMemoryLayerContentProvider : ILayerContentProvider
 public sealed class LayerIndex
 {
     private readonly Dictionary<string, Dictionary<string, string>> _children = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FsNameMap<string>> _childrenByBytes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LayerIndexEntry> _entries = new(StringComparer.Ordinal);
 
     public LayerIndex()
@@ -77,17 +82,25 @@ public sealed class LayerIndex
     public void AddEntry(LayerIndexEntry entry)
     {
         var normalizedPath = NormalizePath(entry.Path);
+        ValidateUtf8Representable(normalizedPath, nameof(entry.Path));
+        if (entry.Type == InodeType.Symlink)
+            ValidateUtf8Representable(entry.SymlinkTarget, nameof(entry.SymlinkTarget));
         var normalizedEntry = entry with { Path = normalizedPath };
         _entries[normalizedPath] = normalizedEntry;
 
         if (normalizedEntry.Type == InodeType.Directory)
+        {
             _children.TryAdd(normalizedPath, new Dictionary<string, string>(StringComparer.Ordinal));
+            _childrenByBytes.TryAdd(normalizedPath, new FsNameMap<string>());
+        }
 
         if (normalizedPath == "/") return;
 
         var parentPath = GetParentPath(normalizedPath);
         EnsureDirectory(parentPath);
-        _children[parentPath][GetBaseName(normalizedPath)] = normalizedPath;
+        var childName = GetBaseName(normalizedPath);
+        _children[parentPath][childName] = normalizedPath;
+        _childrenByBytes[parentPath].Set(FsName.FromString(childName), normalizedPath);
     }
 
     public bool TryGetEntry(string path, out LayerIndexEntry entry)
@@ -100,6 +113,14 @@ public sealed class LayerIndex
         childPath = string.Empty;
         var p = NormalizePath(parentPath);
         if (!_children.TryGetValue(p, out var map)) return false;
+        return map.TryGetValue(name, out childPath!);
+    }
+
+    public bool TryGetChildPath(string parentPath, ReadOnlySpan<byte> name, out string childPath)
+    {
+        childPath = string.Empty;
+        var p = NormalizePath(parentPath);
+        if (!_childrenByBytes.TryGetValue(p, out var map)) return false;
         return map.TryGetValue(name, out childPath!);
     }
 
@@ -146,6 +167,7 @@ public sealed class LayerIndex
             if (existing.Type != InodeType.Directory)
                 throw new InvalidOperationException($"Path '{p}' already exists and is not a directory");
             _children.TryAdd(p, new Dictionary<string, string>(StringComparer.Ordinal));
+            _childrenByBytes.TryAdd(p, new FsNameMap<string>());
             return;
         }
 
@@ -176,6 +198,12 @@ public sealed class LayerIndex
         var lastSlash = path.LastIndexOf('/');
         return lastSlash < 0 ? path : path[(lastSlash + 1)..];
     }
+
+    private static void ValidateUtf8Representable(string value, string paramName)
+    {
+        if (!FsEncoding.TryEncodeUtf8(value, out _))
+            throw new ArgumentException("Layerfs adapter only accepts UTF-8 representable strings.", paramName);
+    }
 }
 
 public sealed record LayerIndexEntry(
@@ -199,7 +227,8 @@ public class LayerSuperBlock : SuperBlock
     private readonly Dictionary<string, LayerInode> _inodeByPath = new(StringComparer.Ordinal);
 
     public LayerSuperBlock(FileSystemType fsType, LayerIndex index, ILayerContentProvider contentProvider,
-        DeviceNumberManager? devManager = null, int minimumReadAheadBytes = 0) : base(devManager)
+        DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null,
+        int minimumReadAheadBytes = 0) : base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         Type = fsType;
         Index = index;
@@ -276,16 +305,20 @@ public sealed class LayerNode
 
     public static LayerNode Directory(string name, int mode = 0x1ED)
     {
+        ValidateUtf8Representable(name, nameof(name));
         return new LayerNode(name, InodeType.Directory, mode);
     }
 
     public static LayerNode File(string name, byte[] content, int mode = 0x1A4)
     {
+        ValidateUtf8Representable(name, nameof(name));
         return new LayerNode(name, InodeType.File, mode) { Content = content };
     }
 
     public static LayerNode Symlink(string name, string target, int mode = 0x1FF)
     {
+        ValidateUtf8Representable(name, nameof(name));
+        ValidateUtf8Representable(target, nameof(target));
         return new LayerNode(name, InodeType.Symlink, mode) { SymlinkTarget = target };
     }
 
@@ -295,9 +328,15 @@ public sealed class LayerNode
         Children[child.Name] = child;
         return this;
     }
+
+    private static void ValidateUtf8Representable(string value, string paramName)
+    {
+        if (!FsEncoding.TryEncodeUtf8(value, out _))
+            throw new ArgumentException("Layerfs adapter only accepts UTF-8 representable strings.", paramName);
+    }
 }
 
-public class LayerInode : Inode
+public class LayerInode : MappingBackedInode
 {
     private readonly LayerIndexEntry _entry;
     private readonly string _path;
@@ -329,7 +368,22 @@ public class LayerInode : Inode
         if (!sb.Index.TryGetChildPath(_path, name, out var childPath)) return null;
 
         var parentDentry = Dentries.Count > 0 ? Dentries[0] : null;
-        return new Dentry(name, sb.GetOrCreateInode(childPath), parentDentry, SuperBlock);
+        return new Dentry(FsName.FromString(name), sb.GetOrCreateInode(childPath), parentDentry, SuperBlock);
+    }
+
+    public override Dentry? Lookup(ReadOnlySpan<byte> name)
+    {
+        if (_entry.Type != InodeType.Directory) return null;
+
+        var sb = (LayerSuperBlock)SuperBlock;
+        if (!sb.Index.TryGetChildPath(_path, name, out var childPath))
+        {
+            SetLookupFailureError(-(int)Errno.ENOENT);
+            return null;
+        }
+
+        var parentDentry = Dentries.Count > 0 ? Dentries[0] : null;
+        return new Dentry(FsName.FromBytes(name), sb.GetOrCreateInode(childPath), parentDentry, SuperBlock);
     }
 
     private static int ComputeInitialLinkCount(LayerSuperBlock sb, string path, LayerIndexEntry entry)
@@ -368,6 +422,23 @@ public class LayerInode : Inode
         return 0;
     }
 
+    public override int Readlink(out byte[]? target)
+    {
+        if (_entry.Type != InodeType.Symlink)
+        {
+            target = null;
+            return -(int)Errno.EINVAL;
+        }
+
+        if (!FsEncoding.TryEncodeUtf8(_entry.SymlinkTarget, out target))
+        {
+            target = null;
+            return -(int)Errno.EIO;
+        }
+
+        return 0;
+    }
+
     protected internal override int WriteSpan(LinuxFile linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
         return -(int)Errno.EROFS;
@@ -398,8 +469,10 @@ public class LayerInode : Inode
             }
         }
 
-        var rc = BackendRead(linuxFile, pageBuffer[..request.Length], request.FileOffset);
-        return rc < 0 ? rc : 0;
+        return TryReadBackingContent(request.FileOffset, pageBuffer[..request.Length], requireFullRead: true,
+            out _)
+            ? 0
+            : -(int)Errno.EIO;
     }
 
     protected override int AopsReadahead(LinuxFile? linuxFile, ReadaheadRequest request)
@@ -429,30 +502,37 @@ public class LayerInode : Inode
         if (maxPageCount <= 0 || startPageIndex >= maxPageCount)
             return;
 
-        var sb = (LayerSuperBlock)SuperBlock;
-        var page = new byte[LinuxConstants.PageSize];
-        var endPageIndex = Math.Min(startPageIndex + pageCount, maxPageCount);
-        for (var pageIndex = startPageIndex; pageIndex < endPageIndex; pageIndex++)
+        var page = ArrayPool<byte>.Shared.Rent(LinuxConstants.PageSize);
+        try
         {
-            if (Mapping.PeekPage((uint)pageIndex) != IntPtr.Zero) continue;
-
-            var ptr = Mapping.GetOrCreatePage((uint)pageIndex, p =>
+            var endPageIndex = Math.Min(startPageIndex + pageCount, maxPageCount);
+            for (var pageIndex = startPageIndex; pageIndex < endPageIndex; pageIndex++)
             {
-                page.AsSpan().Clear();
-                var fileOffset = pageIndex * LinuxConstants.PageSize;
-                if (!sb.ContentProvider.TryRead(_entry, fileOffset, page, out var readLen)) return false;
-                unsafe
+                if (Mapping.PeekPage((uint)pageIndex) != IntPtr.Zero) continue;
+
+                var ptr = Mapping.GetOrCreatePage((uint)pageIndex, p =>
                 {
-                    var dst = new Span<byte>((void*)p, LinuxConstants.PageSize);
-                    dst.Clear();
-                    if (readLen > 0) page.AsSpan(0, readLen).CopyTo(dst);
-                }
+                    page.AsSpan().Clear();
+                    var fileOffset = pageIndex * LinuxConstants.PageSize;
+                    if (!TryReadBackingContent(fileOffset, page, requireFullRead: true, out var readLen))
+                        return false;
+                    unsafe
+                    {
+                        var dst = new Span<byte>((void*)p, LinuxConstants.PageSize);
+                        dst.Clear();
+                        if (readLen > 0) page.AsSpan(0, readLen).CopyTo(dst);
+                    }
 
-                return true;
-            }, out _, true, AllocationClass.Readahead);
+                    return true;
+                }, out _, true, AllocationClass.Readahead);
 
-            if (ptr == IntPtr.Zero)
-                return;
+                if (ptr == IntPtr.Zero)
+                    return;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(page, clearArray: true);
         }
     }
 
@@ -488,9 +568,11 @@ public class LayerInode : Inode
         {
             if (!sb.Index.TryGetChildPath(_path, name, out var childPath)) continue;
             if (!sb.Index.TryGetEntry(childPath, out var childEntry)) continue;
+            if (!FsEncoding.TryEncodeUtf8(name, out var encodedName))
+                continue;
             entries.Add(new DirectoryEntry
             {
-                Name = name,
+                Name = FsName.FromOwnedBytes(encodedName),
                 Ino = sb.GetStableIno(childPath),
                 Type = childEntry.Type
             });
@@ -513,7 +595,28 @@ public class LayerInode : Inode
 
     private int BackendRead(LinuxFile? linuxFile, Span<byte> buffer, long offset)
     {
+        return TryReadBackingContent(offset, buffer, requireFullRead: false, out var n) ? n : -(int)Errno.EIO;
+    }
+
+    private bool TryReadBackingContent(long offset, Span<byte> buffer, bool requireFullRead, out int bytesRead)
+    {
+        bytesRead = 0;
+        if (_entry.Type != InodeType.File || buffer.Length == 0)
+            return true;
+        if (offset < 0)
+            return false;
+
+        var remaining = (long)_entry.Size - offset;
+        if (remaining <= 0)
+            return true;
+
+        var expected = (int)Math.Min(buffer.Length, remaining);
         var sb = (LayerSuperBlock)SuperBlock;
-        return sb.ContentProvider.TryRead(_entry, offset, buffer, out var n) ? n : -(int)Errno.EIO;
+        if (!sb.ContentProvider.TryRead(_entry, offset, buffer[..expected], out bytesRead))
+            return false;
+        if ((uint)bytesRead > (uint)expected)
+            return false;
+
+        return !requireFullRead || bytesRead == expected;
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using Fiberish.Core;
@@ -10,24 +11,113 @@ internal sealed class EpollItem
 {
     public ulong Data;
     public IReadyDispatcher? Dispatcher;
+    public bool IsDeferredEdgeRearmQueued;
     public uint Events;
     public int Fd;
     public LinuxFile File = null!;
     public bool IsReady;
+    public bool NeedsEdgeRearm;
     public IDisposable? WaitRegistration;
 }
 
-public class EpollInode : TmpfsInode
+public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
+    private const int EpollEventSize = 12;
+    private readonly Queue<EpollItem> _deferredEdgeRearms = new();
     private readonly List<EpollItem> _readyList = new();
+    private readonly KernelScheduler _scheduler;
     private readonly AsyncWaitQueue _waitQueue;
     private readonly Dictionary<LinuxFile, EpollItem> _watches = new();
 
     public EpollInode(ulong ino, SuperBlock sb, KernelScheduler scheduler) : base(ino, sb)
     {
+        _scheduler = scheduler;
         _waitQueue = new AsyncWaitQueue(scheduler);
         Type = InodeType.Fifo;
         Mode = 0x1A4; // pseudo device mode, like pipe
+    }
+
+    public override short Poll(LinuxFile linuxFile, short events)
+    {
+        const short POLLIN = 0x0001;
+
+        if ((events & POLLIN) == 0)
+            return 0;
+
+        RefreshDeferredEdgeRearms();
+        return _readyList.Count > 0 ? POLLIN : (short)0;
+    }
+
+    public override bool RegisterWait(LinuxFile linuxFile, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return false;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.Register(callback, _scheduler, events, readWatch);
+    }
+
+    public override IDisposable? RegisterWaitHandle(LinuxFile linuxFile, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return null;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.RegisterHandle(callback, _scheduler, events, readWatch);
+    }
+
+    public override IDisposable? RegisterEdgeTriggeredWaitHandle(LinuxFile linuxFile, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return null;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, _scheduler, events, readWatch);
+    }
+
+    bool IDispatcherWaitSource.RegisterWait(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return false;
+
+        var scheduler = dispatcher.Scheduler;
+        if (scheduler == null)
+            return false;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.Register(callback, scheduler, events, readWatch);
+    }
+
+    IDisposable? IDispatcherWaitSource.RegisterWaitHandle(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return null;
+
+        var scheduler = dispatcher.Scheduler;
+        if (scheduler == null)
+            return null;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.RegisterHandle(callback, scheduler, events, readWatch);
+    }
+
+    IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) == 0)
+            return null;
+
+        var scheduler = dispatcher.Scheduler;
+        if (scheduler == null)
+            return null;
+
+        var readWatch = new QueueReadinessWatch(POLLIN, () => IsReadable(), _waitQueue, _waitQueue.Reset);
+        return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, events, readWatch);
     }
 
     public int Ctl(FiberTask task, int op, int fd, LinuxFile targetFile, uint events, ulong data)
@@ -49,7 +139,10 @@ public class EpollInode : TmpfsInode
         {
             if (!_watches.ContainsKey(targetFile)) return -(int)Errno.ENOENT;
             if (_watches.TryGetValue(targetFile, out var oldItem))
+            {
+                oldItem.NeedsEdgeRearm = false;
                 oldItem.WaitRegistration?.Dispose();
+            }
             _watches.Remove(targetFile);
             _readyList.RemoveAll(x => x.File == targetFile);
             if (_readyList.Count == 0)
@@ -61,6 +154,7 @@ public class EpollInode : TmpfsInode
             item.Events = events;
             item.Data = data;
             item.Dispatcher = dispatcher;
+            item.NeedsEdgeRearm = false;
             item.WaitRegistration?.Dispose();
             item.WaitRegistration = null;
 
@@ -99,6 +193,14 @@ public class EpollInode : TmpfsInode
         var mask = (short)(watchEvents | LinuxConstants.EPOLLERR |
                            LinuxConstants.EPOLLHUP);
 
+        if (item.NeedsEdgeRearm)
+        {
+            if ((currentEvents & mask) != 0)
+                return;
+
+            item.NeedsEdgeRearm = false;
+        }
+
         if ((currentEvents & mask) != 0)
         {
             if (!item.IsReady)
@@ -118,11 +220,16 @@ public class EpollInode : TmpfsInode
         void RePoll()
         {
             AssertSchedulerThread();
-            if (_watches.ContainsValue(item))
+            if (IsWatchRegistered(item))
                 CheckAndRegister(item);
         }
 
-        if (item.File.OpenedInode is IDispatcherWaitSource dispatcherWaitSource)
+        if ((item.Events & LinuxConstants.EPOLLET) != 0 &&
+            item.File.OpenedInode is IDispatcherEdgeWaitSource edgeWaitSource)
+            item.WaitRegistration = edgeWaitSource.RegisterEdgeTriggeredWaitHandle(item.File,
+                item.Dispatcher ?? throw new InvalidOperationException("Epoll host socket watch requires dispatcher."),
+                RePoll, watchEvents);
+        else if (item.File.OpenedInode is IDispatcherWaitSource dispatcherWaitSource)
             item.WaitRegistration = dispatcherWaitSource.RegisterWaitHandle(item.File,
                 item.Dispatcher ?? throw new InvalidOperationException("Epoll host socket watch requires dispatcher."),
                 RePoll, watchEvents);
@@ -130,10 +237,105 @@ public class EpollInode : TmpfsInode
             item.WaitRegistration = item.File.OpenedInode.RegisterWaitHandle(item.File, RePoll, watchEvents);
     }
 
-
-    public int TryHarvestNow(byte[] eventsBuffer, int maxEvents)
+    private void RefreshDeferredEdgeRearms()
     {
         AssertSchedulerThread();
+        var pendingCount = _deferredEdgeRearms.Count;
+        for (var i = 0; i < pendingCount; i++)
+        {
+            var item = _deferredEdgeRearms.Dequeue();
+            item.IsDeferredEdgeRearmQueued = false;
+
+            if (!item.NeedsEdgeRearm || item.IsReady || item.WaitRegistration != null)
+                continue;
+
+            if (!IsWatchRegistered(item))
+                continue;
+
+            if ((item.Events & 0xFFFF) == 0)
+            {
+                item.NeedsEdgeRearm = false;
+                continue;
+            }
+
+            CheckAndRegister(item);
+            if (item.NeedsEdgeRearm)
+                EnqueueDeferredEdgeRearm(item);
+        }
+    }
+
+    private void RearmEdgeTriggeredItem(EpollItem item)
+    {
+        AssertSchedulerThread();
+        item.WaitRegistration?.Dispose();
+        item.WaitRegistration = null;
+        item.NeedsEdgeRearm = false;
+
+        var watchEvents = (short)(item.Events & 0xFFFF);
+        if (watchEvents == 0)
+            return;
+
+        var openedInode = item.File.OpenedInode
+                          ?? throw new InvalidOperationException("Epoll watch target inode is unavailable.");
+
+        if (openedInode is IDispatcherEdgeWaitSource edgeWaitSource)
+        {
+            var dispatcher = item.Dispatcher
+                             ?? throw new InvalidOperationException(
+                                 "Epoll edge-triggered watch requires dispatcher.");
+            item.WaitRegistration = edgeWaitSource.RegisterEdgeTriggeredWaitHandle(item.File,
+                dispatcher,
+                RePollForEdge, watchEvents);
+            if (item.WaitRegistration != null)
+                return;
+        }
+        else
+        {
+            item.WaitRegistration = openedInode.RegisterEdgeTriggeredWaitHandle(item.File, RePollForEdge, watchEvents);
+            if (item.WaitRegistration != null)
+                return;
+        }
+
+        item.NeedsEdgeRearm = true;
+        EnqueueDeferredEdgeRearm(item);
+        return;
+
+        void RePollForEdge()
+        {
+            AssertSchedulerThread();
+            if (!IsWatchRegistered(item))
+                return;
+
+            CheckAndRegister(item);
+        }
+    }
+
+    private bool IsWatchRegistered(EpollItem item)
+    {
+        return _watches.TryGetValue(item.File, out var current) && ReferenceEquals(current, item);
+    }
+
+    private void EnqueueDeferredEdgeRearm(EpollItem item)
+    {
+        if (item.IsDeferredEdgeRearmQueued)
+            return;
+
+        item.IsDeferredEdgeRearmQueued = true;
+        _deferredEdgeRearms.Enqueue(item);
+    }
+
+    private bool IsReadable()
+    {
+        AssertSchedulerThread();
+        RefreshDeferredEdgeRearms();
+        return _readyList.Count > 0;
+    }
+
+
+    public int TryHarvestNow(Span<byte> eventsBuffer, int maxEvents)
+    {
+        AssertSchedulerThread();
+        RefreshDeferredEdgeRearms();
         if (_readyList.Count > 0)
             return HarvestEvents(eventsBuffer, maxEvents);
         return 0;
@@ -145,65 +347,98 @@ public class EpollInode : TmpfsInode
         return new EpollAwaitable(task, this, eventsBuffer, maxEvents, timeout, syscallNr);
     }
 
-    private int HarvestEvents(byte[] buffer, int maxEvents)
+    private int HarvestEvents(Span<byte> buffer, int maxEvents)
     {
         AssertSchedulerThread();
         var count = Math.Min(_readyList.Count, maxEvents);
-        var structSize = 12; // Linux i386 struct epoll_event is 12 bytes packed (__uint32_t events, __uint64_t data)
-
-        // Items to re-evaluate for Level-Triggered
-        var reEvalList = new List<EpollItem>();
+        EpollItem[]? reEvalItems = null;
+        var reEvalCount = 0;
+        EpollItem[]? edgeRearmItems = null;
+        var edgeRearmCount = 0;
 
         var harvested = 0;
-        for (var i = 0; i < count; i++)
+        try
         {
-            var item = _readyList[i];
-
-            // Re-poll the underlying FD one last time exactly at harvest to get the precise mask
-            var watchEvents = (short)(item.Events & 0xFFFF);
-            var currentEvents = item.File.OpenedInode!.Poll(item.File, watchEvents);
-            var mask = (short)(watchEvents | LinuxConstants.EPOLLERR |
-                               LinuxConstants.EPOLLHUP);
-
-            var finalEvents = (uint)(currentEvents & mask);
-
-            if (finalEvents == 0)
+            for (var i = 0; i < count; i++)
             {
-                // False alarm or event cleared before we harvested
+                var item = _readyList[i];
+
+                // Re-poll the underlying FD one last time exactly at harvest to get the precise mask
+                var watchEvents = (short)(item.Events & 0xFFFF);
+                var currentEvents = item.File.OpenedInode!.Poll(item.File, watchEvents);
+                var mask = (short)(watchEvents | LinuxConstants.EPOLLERR |
+                                   LinuxConstants.EPOLLHUP);
+
+                var finalEvents = (uint)(currentEvents & mask);
+
+                if (finalEvents == 0)
+                {
+                    // False alarm or event cleared before we harvested
+                    item.IsReady = false;
+                    if ((item.Events & 0xFFFF) != 0)
+                        AddScratchItem(ref reEvalItems, ref reEvalCount, count, item);
+                    continue;
+                }
+
+                var evSpan = buffer.Slice(harvested * EpollEventSize, EpollEventSize);
+                BinaryPrimitives.WriteUInt32LittleEndian(evSpan.Slice(0, 4), finalEvents);
+                BinaryPrimitives.WriteUInt64LittleEndian(evSpan.Slice(4, 8), item.Data);
+
                 item.IsReady = false;
-                if ((item.Events & LinuxConstants.EPOLLONESHOT) == 0)
-                    reEvalList.Add(item);
-                continue;
+                harvested++;
+
+                if ((item.Events & LinuxConstants.EPOLLONESHOT) != 0)
+                    // Oneshot means it's disabled after triggering
+                    item.Events &= ~(uint)0xFFFF; // Clear watch events, keep data
+                else if ((item.Events & LinuxConstants.EPOLLET) != 0)
+                    AddScratchItem(ref edgeRearmItems, ref edgeRearmCount, count, item);
+                else if ((item.Events & LinuxConstants.EPOLLET) == 0)
+                    // Level-triggered: it should keep firing if data is still available.
+                    // We'll re-evaluate it immediately after slicing the read queue.
+                    AddScratchItem(ref reEvalItems, ref reEvalCount, count, item);
             }
 
-            // Write into the byte span
-            var evSpan = buffer.AsSpan().Slice(harvested * structSize, structSize);
-            BinaryPrimitives.WriteUInt32LittleEndian(evSpan.Slice(0, 4), finalEvents);
-            BinaryPrimitives.WriteUInt64LittleEndian(evSpan.Slice(4, 8), item.Data);
+            _readyList.RemoveRange(0, count);
 
-            item.IsReady = false;
-            harvested++;
+            // Re-arm LT events implicitly by re-checking them
+            for (var i = 0; i < reEvalCount; i++)
+            {
+                var item = reEvalItems![i];
+                if (IsWatchRegistered(item))
+                    CheckAndRegister(item);
+            }
 
-            if ((item.Events & LinuxConstants.EPOLLONESHOT) != 0)
-                // Oneshot means it's disabled after triggering
-                item.Events &= ~(uint)0xFFFF; // Clear watch events, keep data
-            else if ((item.Events & LinuxConstants.EPOLLET) == 0)
-                // Level-triggered: it should keep firing if data is still available.
-                // We'll re-evaluate it immediately after slicing the read queue.
-                reEvalList.Add(item);
+            for (var i = 0; i < edgeRearmCount; i++)
+            {
+                var item = edgeRearmItems![i];
+                if (IsWatchRegistered(item))
+                    RearmEdgeTriggeredItem(item);
+            }
+
+            if (_readyList.Count == 0)
+                _waitQueue.Reset();
+
+            return harvested;
+        }
+        finally
+        {
+            if (reEvalItems != null)
+            {
+                Array.Clear(reEvalItems, 0, reEvalCount);
+                ArrayPool<EpollItem>.Shared.Return(reEvalItems, clearArray: false);
+            }
+            if (edgeRearmItems != null)
+            {
+                Array.Clear(edgeRearmItems, 0, edgeRearmCount);
+                ArrayPool<EpollItem>.Shared.Return(edgeRearmItems, clearArray: false);
+            }
         }
 
-        _readyList.RemoveRange(0, count);
-
-        // Re-arm LT events implicitly by re-checking them
-        foreach (var item in reEvalList)
-            if (_watches.ContainsValue(item))
-                CheckAndRegister(item);
-
-        if (_readyList.Count == 0)
-            _waitQueue.Reset();
-
-        return harvested;
+        static void AddScratchItem(ref EpollItem[]? items, ref int itemCount, int capacity, EpollItem item)
+        {
+            items ??= ArrayPool<EpollItem>.Shared.Rent(capacity);
+            items[itemCount++] = item;
+        }
     }
 
     private static void AssertSchedulerThread([CallerMemberName] string? caller = null)
@@ -338,6 +573,8 @@ public class EpollInode : TmpfsInode
             if (_completed) return;
             _queueWaitRegistration?.Dispose();
             _queueWaitRegistration = null;
+
+            _inode.RefreshDeferredEdgeRearms();
 
             if (_task.HasInterruptingPendingSignal())
             {

@@ -21,6 +21,8 @@ public sealed class PodishRunSpec
     public NetworkMode NetworkMode { get; init; } = NetworkMode.Host;
     public string? Image { get; init; }
     public string? Rootfs { get; init; }
+    public string? FileSystemBackend { get; init; }
+    public string? User { get; init; }
     public string? Exe { get; init; }
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string[] Volumes { get; init; } = Array.Empty<string>();
@@ -84,6 +86,7 @@ public sealed class PodishContainerSession
     public bool HasTerminal => _terminalBridge != null;
     public bool IsCompleted => _runTask?.IsCompleted ?? false;
     public int? InitPid => _processController.InitPid;
+    public bool HasStarted => _processController.HasStarted;
 
     public void SetOutputHandler(Action<TtyEndpointKind, ReadOnlySpan<byte>>? handler)
     {
@@ -146,6 +149,7 @@ public sealed class ContainerProcessController
     private Action<int>? _signalInit;
 
     public int? InitPid { get; private set; }
+    public bool HasStarted { get; private set; }
 
     public void BindInitProcess(int pid, Action<int> signalInit)
     {
@@ -153,6 +157,7 @@ public sealed class ContainerProcessController
         lock (_lock)
         {
             InitPid = pid;
+            HasStarted = true;
             _signalInit = signalInit;
             if (_pendingSignals.Count > 0)
             {
@@ -484,6 +489,8 @@ public sealed class PodishContext : IDisposable
             NetworkMode = spec.NetworkMode,
             Image = spec.Image,
             Rootfs = rootfsName,
+            FileSystemBackend = "hostfs",
+            User = spec.User,
             Exe = spec.Exe,
             ExeArgs = spec.ExeArgs,
             Volumes = spec.Volumes,
@@ -572,11 +579,15 @@ public sealed class PodishContext : IDisposable
         {
             RootfsPath = rootfsPath,
             RootFileSystemFactory = rootFileSystemFactory,
+            RootfsMode = useRootfs,
+            FileSystemBackend = ParseContainerFileSystemBackend(spec.FileSystemBackend,
+                useRootfs || rootFileSystemFactory != null),
             Exe = spec.Exe ?? string.Empty,
             ExeArgs = spec.ExeArgs,
             Volumes = spec.Volumes,
             GuestEnvs = spec.Env,
             DnsServers = spec.Dns,
+            User = spec.User,
             UseTty = spec.Interactive && spec.Tty,
             Strace = spec.Strace,
             UseOverlay = !useRootfs && rootFileSystemFactory == null,
@@ -632,6 +643,22 @@ public sealed class PodishContext : IDisposable
         {
             runtimeThread.Dispose();
         }
+    }
+
+    private static ContainerFileSystemBackend ParseContainerFileSystemBackend(string? raw, bool useRootfs)
+    {
+        var normalized = (raw ?? (useRootfs ? "hostfs" : "overlay-silkfs")).Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "" when useRootfs => ContainerFileSystemBackend.Hostfs,
+            "" => ContainerFileSystemBackend.OverlaySilkfs,
+            "hostfs" => ContainerFileSystemBackend.Hostfs,
+            "tmpfs" => ContainerFileSystemBackend.Tmpfs,
+            "silkfs" => ContainerFileSystemBackend.Silkfs,
+            "overlay-tmpfs" => ContainerFileSystemBackend.OverlayTmpfs,
+            "overlay-silkfs" => ContainerFileSystemBackend.OverlaySilkfs,
+            _ => throw new InvalidOperationException($"unsupported filesystem backend: {raw}")
+        };
     }
 
     public static bool TryParsePodmanLogLevel(string raw, out LogLevel level)

@@ -28,7 +28,7 @@ A .NET-based x86 emulation and container orchestration platform for the web, pow
 ### Build Solution
 To build the managed solution in Release mode:
 ```bash
-dotnet build Fiberish.slnx -c Release
+dotnet build Podish.slnx -c Release
 ```
 
 ### Publish Browser Application

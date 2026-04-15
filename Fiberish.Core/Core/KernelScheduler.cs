@@ -13,6 +13,11 @@ namespace Fiberish.Core;
 
 public class KernelScheduler
 {
+    private const int DefaultInstructionLimit = 10_000_000;
+    private const int InteractiveBurstBudget = 3;
+    private const int InteractiveInstructionLimit = 250_000;
+    private const int LatencySensitiveInstructionLimit = 1_000_000;
+    private const long ForegroundLatencyGraceMs = 50;
     private const int RunQueueDrainEventBudget = 64;
     private static readonly ILogger Logger = Logging.CreateLogger<KernelScheduler>();
     private readonly Stack<AsyncWaitQueue> _asyncWaitQueuePool = new();
@@ -27,10 +32,17 @@ public class KernelScheduler
             SingleReader = true,
             SingleWriter = false
         });
+    private readonly Channel<SchedulerWorkItem> _urgentEvents =
+        Channel.CreateUnbounded<SchedulerWorkItem>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false
+        });
 
     // Process Management
     private readonly Dictionary<int, Process> _processes = [];
 
+    private readonly Queue<FiberTask> _foregroundRunQueue = new();
     private readonly Queue<FiberTask> _runQueue = new();
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly KernelSyncContext _synchronizationContext;
@@ -43,12 +55,15 @@ public class KernelScheduler
     private int _nextTaskId;
     private int _ownerThreadId;
 
+    private long _foregroundLatencyGraceUntilTick;
     private int _wakePending;
 
     public KernelScheduler()
     {
         _synchronizationContext = new KernelSyncContext(this);
     }
+
+    public KernelRuntime? Runtime { get; set; }
 
     public long CurrentTick => _timerSystem.CurrentTick;
     public bool Running { get; set; } = true;
@@ -58,6 +73,14 @@ public class KernelScheduler
     public FiberTask? CurrentTask { get; internal set; }
     public int InitPid => Volatile.Read(ref _initPid);
     public bool EngineInitReaperEnabled => Volatile.Read(ref _engineInitReaperEnabled) != 0;
+    public int ProcessCount
+    {
+        get
+        {
+            AssertSchedulerThread();
+            return _processes.Count;
+        }
+    }
 
 
     public int OwnerThreadId => Volatile.Read(ref _ownerThreadId);
@@ -144,14 +167,14 @@ public class KernelScheduler
         AssertSchedulerThread();
         if (process.MemoryReleased) return true;
 
-        var beforeBytes = ExternalPageManager.GetAllocatedBytes();
-        var beforeByClass = ExternalPageManager.GetAllocationClassStatsSummary();
+        var beforeBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
+        var beforeByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstBefore, cowReplaceBefore) = VMAManager.GetCowAllocationCounters();
         var refsBefore = process.Mem.GetSharedRefCount();
         var refsAfter = process.Mem.ReleaseSharedRef(engine);
         process.MemoryReleased = true;
-        var afterBytes = ExternalPageManager.GetAllocatedBytes();
-        var afterByClass = ExternalPageManager.GetAllocationClassStatsSummary();
+        var afterBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
+        var afterByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstAfter, cowReplaceAfter) = VMAManager.GetCowAllocationCounters();
         Logger.LogDebug(
             "[MemRelease] PID={Pid} released VM pages bytesBefore={BeforeBytes} bytesAfter={AfterBytes} " +
@@ -408,7 +431,7 @@ public class KernelScheduler
                 Logger.LogWarning(
                     "Ready-queue token state drift detected for TID={Tid}: IsReadyQueued=true but task missing from run queue. Re-enqueuing.",
                     task.TID);
-                _runQueue.Enqueue(task);
+                EnqueueReadyTask(task);
                 AssertReadyQueueInvariant(task, "EnqueueTask.repair");
                 EnqueueWake();
                 return;
@@ -423,19 +446,81 @@ public class KernelScheduler
 
         task.IsReadyQueued = true;
         task.Status = FiberTaskStatus.Ready;
-        _runQueue.Enqueue(task);
+        EnqueueReadyTask(task);
         AssertReadyQueueInvariant(task, "EnqueueTask.new");
 
         EnqueueWake();
     }
 
+    private void EnqueueReadyTask(FiberTask task)
+    {
+        if (ShouldUseForegroundQueue(task))
+            _foregroundRunQueue.Enqueue(task);
+        else
+            _runQueue.Enqueue(task);
+    }
+
     private bool RunQueueContainsTask(FiberTask task)
     {
+        foreach (var queued in _foregroundRunQueue)
+            if (ReferenceEquals(queued, task))
+                return true;
+
         foreach (var queued in _runQueue)
             if (ReferenceEquals(queued, task))
                 return true;
 
         return false;
+    }
+
+    private static bool IsForegroundTask(FiberTask? task)
+    {
+        if (task?.Process.ControllingTty is not { } tty)
+            return false;
+
+        return tty.ForegroundPgrp > 0 && task.Process.PGID == tty.ForegroundPgrp;
+    }
+
+    private bool HasForegroundLatencyGrace
+    {
+        get
+        {
+            return Volatile.Read(ref _foregroundLatencyGraceUntilTick) > _timerSystem.CurrentTick;
+        }
+    }
+
+    private bool ShouldScheduleUrgent(FiberTask? task)
+    {
+        return task != null && IsForegroundTask(task) && (task.HasInteractiveBurstBudget || HasForegroundLatencyGrace);
+    }
+
+    private bool ShouldUseForegroundQueue(FiberTask task)
+    {
+        return IsForegroundTask(task) && (task.HasInteractiveBurstBudget || HasForegroundLatencyGrace);
+    }
+
+    private void ExtendForegroundLatencyGrace()
+    {
+        var currentTick = _timerSystem.CurrentTick;
+        var candidate = currentTick + ForegroundLatencyGraceMs;
+        var observed = Volatile.Read(ref _foregroundLatencyGraceUntilTick);
+        while (observed < candidate)
+        {
+            var previous = Interlocked.CompareExchange(ref _foregroundLatencyGraceUntilTick, candidate, observed);
+            if (previous == observed)
+                return;
+            observed = previous;
+        }
+    }
+
+    internal void NoteInteractiveWake(FiberTask task)
+    {
+        AssertSchedulerThread();
+        if (IsForegroundTask(task))
+        {
+            task.SeedInteractiveBurst(InteractiveBurstBudget);
+            ExtendForegroundLatencyGrace();
+        }
     }
 
     public void ScheduleLocal(FiberTask task)
@@ -452,7 +537,7 @@ public class KernelScheduler
             return;
         }
 
-        EnqueueWorkItem(SchedulerWorkItem.ResumeTask(task));
+        EnqueueWorkItem(SchedulerWorkItem.ResumeTask(task), ShouldScheduleUrgent(task));
     }
 
     public void Schedule(FiberTask task)
@@ -463,15 +548,18 @@ public class KernelScheduler
             ScheduleFromAnyThread(task);
     }
 
-    private void EnqueueWorkItem(SchedulerWorkItem item)
+    private void EnqueueWorkItem(SchedulerWorkItem item, bool urgent = false)
     {
-        _events.Writer.TryWrite(item);
+        if (urgent)
+            _urgentEvents.Writer.TryWrite(item);
+        else
+            _events.Writer.TryWrite(item);
         EnqueueWake();
     }
 
-    private void EnqueueContinuation(Action continuation, FiberTask? context)
+    private void EnqueueContinuation(Action continuation, FiberTask? context, bool urgent = false)
     {
-        EnqueueWorkItem(SchedulerWorkItem.IngressAction(continuation, context));
+        EnqueueWorkItem(SchedulerWorkItem.IngressAction(continuation, context), urgent);
     }
 
     public void ScheduleLocal(Action continuation, FiberTask? context = null)
@@ -483,6 +571,17 @@ public class KernelScheduler
     public void ScheduleFromAnyThread(Action continuation, FiberTask? context = null)
     {
         EnqueueWorkItem(SchedulerWorkItem.IngressAction(continuation, context));
+    }
+
+    internal void ScheduleLocal(Action continuation, FiberTask? context, bool urgent)
+    {
+        AssertSchedulerThread();
+        EnqueueContinuation(continuation, context, urgent);
+    }
+
+    internal void ScheduleFromAnyThread(Action continuation, FiberTask? context, bool urgent)
+    {
+        EnqueueWorkItem(SchedulerWorkItem.IngressAction(continuation, context), urgent);
     }
 
     internal void RunIngress(Action action, FiberTask? context = null)
@@ -505,6 +604,14 @@ public class KernelScheduler
             ScheduleFromAnyThread(continuation, context);
     }
 
+    internal void Schedule(Action continuation, FiberTask? context, bool urgent)
+    {
+        if (IsSchedulerThread)
+            ScheduleLocal(continuation, context, urgent);
+        else
+            ScheduleFromAnyThread(continuation, context, urgent);
+    }
+
     internal void Schedule(SchedulerWorkItem item)
     {
         // ResumeTask is just another way to request "make this task runnable". If we are already
@@ -521,15 +628,21 @@ public class KernelScheduler
         if (IsSchedulerThread)
         {
             if (task.TrySetWaitReason(token, reason, false))
+            {
+                NoteInteractiveWake(task);
                 ScheduleContinuation(continuation, task);
+            }
             return;
         }
 
         ScheduleFromAnyThread(() =>
         {
             if (task.TrySetWaitReason(token, reason, false))
+            {
+                NoteInteractiveWake(task);
                 ScheduleContinuation(continuation, task);
-        }, task);
+            }
+        }, task, IsForegroundTask(task));
     }
 
     internal void ScheduleContinuation(Action continuation, FiberTask task)
@@ -540,7 +653,7 @@ public class KernelScheduler
         // Wait/awaiter continuations are scheduler-thread callbacks associated with a task
         // context, not guest instruction slices. Run them through the ingress FIFO so they
         // preserve event order without mutating the task's runnable-slice state machine.
-        Schedule(continuation, task);
+        Schedule(continuation, task, ShouldScheduleUrgent(task));
     }
 
     internal void PostSynchronizationContext(SendOrPostCallback callback, object? state, FiberTask? context)
@@ -623,11 +736,11 @@ public class KernelScheduler
                 }
 
                 // 0. Process Continuations (High Priority)
-                var hadRunnableTasks = _runQueue.Count > 0;
+                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0;
                 var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
 
                 // 1. Process Timers & Wait
-                if (_runQueue.Count == 0 && !drainedEvents)
+                if (_foregroundRunQueue.Count == 0 && _runQueue.Count == 0 && !drainedEvents)
                 {
                     // Check scheduler state - this will detect actual bugs
                     ValidateSchedulerState();
@@ -672,12 +785,16 @@ public class KernelScheduler
                 }
 
                 // 2. Run Task
-                if (TryDequeue(out var task) && task != null)
+                if (TryDequeueInternal(out var task, out var foregroundDispatch) && task != null)
                 {
                     // Stale queue entry: task may have transitioned to Waiting/Terminated
                     // after it was enqueued (e.g., async syscall path). Skip safely.
                     if (task.Status != FiberTaskStatus.Ready)
                         continue;
+
+                    var interactiveDispatch = foregroundDispatch || ShouldUseForegroundQueue(task);
+                    if (interactiveDispatch)
+                        task.ConsumeInteractiveBurstDispatch();
 
                     task.Status = FiberTaskStatus.Running;
 
@@ -689,7 +806,12 @@ public class KernelScheduler
                     SynchronizationContext.SetSynchronizationContext(GetSynchronizationContextFor(task));
                     try
                     {
-                        task.RunSlice();
+                        var instructionLimit = interactiveDispatch
+                            ? InteractiveInstructionLimit
+                            : HasForegroundLatencyGrace
+                                ? LatencySensitiveInstructionLimit
+                                : DefaultInstructionLimit;
+                        task.RunSlice(instructionLimit);
                     }
                     finally
                     {
@@ -720,163 +842,34 @@ public class KernelScheduler
         }
     }
 
-    public async Task RunAsync(long maxTicks = -1)
-    {
-        BindOwnerThreadIfNeeded();
-        var previousSyncContext = SynchronizationContext.Current;
-        SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
-        Logger.LogInformation("KernelScheduler async loop started.");
-        var exitReason = "running=false";
-
-        var startTick = _timerSystem.CurrentTick;
-        var lastYieldMs = _sw.ElapsedMilliseconds;
-
-        try
-        {
-            while (Running)
-            {
-                _isInsideRunLoop = true;
-
-                // Advance timer to current physical time (in ms)
-                var nowMs = startTick + _sw.ElapsedMilliseconds;
-                _timerSystem.Advance(nowMs);
-
-                if (maxTicks > 0 && CurrentTick >= maxTicks)
-                {
-                    Logger.LogWarning("KernelScheduler reached max ticks limit. Stopping.");
-                    exitReason = "max-ticks";
-                    break;
-                }
-
-                // 0. Process Continuations (High Priority)
-                var hadRunnableTasks = _runQueue.Count > 0;
-                var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
-
-                // 1. Process Timers & Wait
-                if (_runQueue.Count == 0 && !drainedEvents)
-                {
-                    // Check scheduler state - this will detect actual bugs
-                    ValidateSchedulerState();
-
-                    var (anyAlive, anyWaiting) = GetTaskLiveness();
-                    if (!anyAlive)
-                    {
-                        Logger.LogInformation("No active tasks. Exiting loop.");
-                        Running = false;
-                        exitReason = "no-active-tasks";
-                        break;
-                    }
-
-                    // Calculate wait time
-                    long waitTime = -1;
-                    if (_timerSystem.HasTimers)
-                    {
-                        var nextTick = _timerSystem.GetNextExpiration();
-                        if (nextTick.HasValue)
-                        {
-                            waitTime = nextTick.Value - _timerSystem.CurrentTick;
-                            if (waitTime < 0) waitTime = 0;
-                        }
-                    }
-                    else
-                    {
-                        // If anyWaiting is true, we must wait indefinitely for external wakeups.
-                        if (anyWaiting) waitTime = -1;
-                        else
-                            waitTime = 0;
-                    }
-
-                    if (waitTime == 0)
-                        // In some environments, a 0-wait is expensive/spinning. 
-                        // But in Wasm, waitTime=0 usually means we should yield as much as possible.
-                        // If it came from line 782 (timer already expired), we should spin once or yield.
-                        // If it came from line 790 (no timers, nothing waiting), we probably should wait indefinitely for external wakeups.
-                        waitTime = anyWaiting ? -1 : 1;
-
-                    _isInsideRunLoop = false;
-                    SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-                    await WaitForEventAsync((int)waitTime);
-                    SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
-                    continue;
-                }
-
-                // 2. Run Task
-                if (TryDequeue(out var task) && task != null)
-                {
-                    if (task.Status != FiberTaskStatus.Ready)
-                        continue;
-
-                    task.Status = FiberTaskStatus.Running;
-
-                    var previous = SynchronizationContext.Current;
-                    var previousTask = CurrentTask;
-                    CurrentTask = task;
-                    SynchronizationContext.SetSynchronizationContext(GetSynchronizationContextFor(task));
-                    try
-                    {
-                        task.RunSlice();
-                    }
-                    finally
-                    {
-                        SynchronizationContext.SetSynchronizationContext(previous);
-                        CurrentTask = previousTask;
-                    }
-                }
-                else if (TryFindReadyTask(out var readyTaskAfterDequeueMiss))
-                {
-                    EnqueueTask(readyTaskAfterDequeueMiss!);
-                }
-
-                // Cooperative yield every so often to keep JS event loop responsive
-                var currentMs = _sw.ElapsedMilliseconds;
-                if (currentMs - lastYieldMs >= 10 && _runQueue.Count > 0)
-                {
-                    lastYieldMs = currentMs;
-                    _isInsideRunLoop = false;
-                    SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-                    await Task.Yield();
-                    SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            exitReason = $"exception:{ex.GetType().Name}";
-            Logger.LogError(ex, "KernelScheduler async loop crashed.");
-            throw;
-        }
-        finally
-        {
-            SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-            Logger.LogInformation("KernelScheduler async loop stopped. reason={Reason} running={Running} tick={Tick}",
-                exitReason,
-                Running, CurrentTick);
-        }
-    }
-
-    private void DrainContinuations()
-    {
-        DrainEvents();
-    }
-
-    private bool DrainEvents()
-    {
-        return DrainEventsWithBudget(int.MaxValue);
-    }
-
     private bool DrainEventsWithBudget(int maxItems)
     {
         var drained = false;
+        drained |= DrainEventChannelWithBudget(_urgentEvents, int.MaxValue);
+        drained |= DrainEventChannelWithBudget(_events, maxItems);
+
+        if (drained && !_urgentEvents.Reader.TryPeek(out _) && !_events.Reader.TryPeek(out _))
+            _wakeEvent.Reset();
+        return drained;
+    }
+
+    private bool DrainEventChannelWithBudget(Channel<SchedulerWorkItem> channel, int maxItems)
+    {
+        var drained = false;
         var drainedCount = 0;
-        while (drainedCount < maxItems && _events.Reader.TryRead(out var item))
+        while (drainedCount < maxItems && channel.Reader.TryRead(out var item))
         {
             drained = true;
             drainedCount++;
             ExecuteEvent(item);
         }
 
-        if (drained && !_events.Reader.TryPeek(out _)) _wakeEvent.Reset();
         return drained;
+    }
+
+    private bool DrainEvents()
+    {
+        return DrainEventsWithBudget(int.MaxValue);
     }
 
     private bool TryFindReadyTask(out FiberTask? readyTask)
@@ -892,11 +885,6 @@ public class KernelScheduler
         return false;
     }
 
-    private void WaitForEvent()
-    {
-        WaitForEvent(-1);
-    }
-
     private void WaitForEvent(int timeoutMs)
     {
         if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
@@ -907,28 +895,6 @@ public class KernelScheduler
         }
 
         _wakeEvent.Wait(timeoutMs);
-        _wakeEvent.Reset();
-    }
-
-    private async ValueTask WaitForEventAsync(int timeoutMs)
-    {
-        if (timeoutMs < 0)
-        {
-            await _events.Reader.WaitToReadAsync().ConfigureAwait(false);
-        }
-        else
-        {
-            using var cts = new CancellationTokenSource(timeoutMs);
-            try
-            {
-                await _events.Reader.WaitToReadAsync(cts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Timeout elapsed
-            }
-        }
-
         _wakeEvent.Reset();
     }
 
@@ -998,10 +964,7 @@ public class KernelScheduler
         if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
             BrowserSchedulerHostBridge.SignalSchedulerWake();
 
-        if (Interlocked.Exchange(ref _wakePending, 1) != 0)
-        {
-            return;
-        }
+        if (Interlocked.Exchange(ref _wakePending, 1) != 0) return;
 
         _events.Writer.TryWrite(SchedulerWorkItem.WakeScheduler());
     }
@@ -1025,7 +988,7 @@ public class KernelScheduler
         var sb = new StringBuilder();
         sb.AppendLine($"KERNEL PANIC: {reason}");
         sb.AppendLine($"CurrentTick: {CurrentTick}");
-        sb.AppendLine($"RunQueue: {_runQueue.Count}");
+        sb.AppendLine($"RunQueue: {_foregroundRunQueue.Count + _runQueue.Count}");
 
         sb.AppendLine("Tasks:");
         foreach (var t in _tasks.Values)
@@ -1077,10 +1040,18 @@ public class KernelScheduler
             }
     }
 
-    private bool TryDequeue(out FiberTask? task)
+    private bool TryDequeueInternal(out FiberTask? task, out bool foregroundDispatch)
     {
-        if (!_runQueue.TryDequeue(out task!))
-            return false;
+        if (_foregroundRunQueue.TryDequeue(out task!))
+        {
+            foregroundDispatch = true;
+        }
+        else
+        {
+            foregroundDispatch = false;
+            if (!_runQueue.TryDequeue(out task!))
+                return false;
+        }
 
         if (task != null)
             // Dequeue consumes the single queued wake token for this task. The task may still be
@@ -1089,6 +1060,11 @@ public class KernelScheduler
             task.IsReadyQueued = false;
 
         return true;
+    }
+
+    private bool TryDequeue(out FiberTask? task)
+    {
+        return TryDequeueInternal(out task, out _);
     }
 
     [Conditional("DEBUG")]
@@ -1263,19 +1239,6 @@ public class KernelScheduler
         return count;
     }
 
-    public void SignalTask(int tid, int signal)
-    {
-        if (IsSchedulerThread)
-        {
-            AssertSchedulerThread();
-            var task = GetTask(tid);
-            task?.PostSignal(signal);
-            return;
-        }
-
-        SignalTaskFromAnyThread(tid, signal);
-    }
-
     public void SignalTaskFromAnyThread(int tid, int signal)
     {
         RunIngress(() =>
@@ -1307,18 +1270,9 @@ public class KernelScheduler
 
     public readonly struct TimerAwaiter(long ticks, KernelScheduler scheduler) : INotifyCompletion
     {
-        private readonly long _ticks = ticks;
-        private readonly KernelScheduler _scheduler = scheduler;
-
-        public bool IsCompleted => _ticks <= 0;
-
         public void OnCompleted(Action continuation)
         {
-            _scheduler.ScheduleTimer(_ticks, continuation);
-        }
-
-        public void GetResult()
-        {
+            scheduler.ScheduleTimer(ticks, continuation);
         }
     }
 

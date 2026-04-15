@@ -114,7 +114,7 @@ public partial class SyscallManager
         try
         {
             if (f != null)
-                mmapFile = new LinuxFile(f.Dentry, f.Flags, f.Mount, LinuxFile.ReferenceKind.MmapHold, f.OpenedInode);
+                mmapFile = new LinuxFile(f.LivePath, f.Flags, LinuxFile.ReferenceKind.MmapHold, f.OpenedInode);
 
             var res = ProcessAddressSpaceSync.Mmap(Mem, engine, addr, len, (Protection)prot, (MapFlags)flags,
                 mmapFile, offset, "MMAP2");
@@ -154,7 +154,22 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysMadvise(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        return 0; // No-op
+        if (a2 == 0) return 0;
+        if ((a1 & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
+
+        var alignedLen = a2 > uint.MaxValue - LinuxConstants.PageOffsetMask
+            ? uint.MaxValue & LinuxConstants.PageMask
+            : (a2 + LinuxConstants.PageOffsetMask) & ~LinuxConstants.PageOffsetMask;
+
+        return a3 switch
+        {
+            LinuxConstants.MADV_DONTNEED => ProcessAddressSpaceSync.MadviseDontNeed(Mem, engine, a1, alignedLen),
+            LinuxConstants.MADV_DONTFORK => ProcessAddressSpaceSync.MadviseForkInheritance(Mem, engine, a1,
+                alignedLen, true),
+            LinuxConstants.MADV_DOFORK => ProcessAddressSpaceSync.MadviseForkInheritance(Mem, engine, a1,
+                alignedLen, false),
+            _ => 0
+        };
     }
 
     private async ValueTask<int> SysMsync(Engine engine, uint addr, uint len, uint flags, uint a4, uint a5,
@@ -194,6 +209,11 @@ public partial class SyscallManager
         // Find the existing VmArea containing oldAddr
         var oldVma = Mem.FindVmArea(oldAddr);
         if (oldVma == null) return -(int)Errno.EFAULT;
+
+        // Linux mremap operates on an existing mapping, not an arbitrary subrange inside a
+        // larger VMA. Treat subrange remaps conservatively instead of mutating adjacent VMAs
+        // into a shape the guest didn't actually own.
+        if (oldAddr != oldVma.Start) return -(int)Errno.EINVAL;
 
         // Verify the old range is fully contained within the VMA
         if (oldAddr + oldLenAligned > oldVma.End) return -(int)Errno.EFAULT;
@@ -323,6 +343,8 @@ public partial class SyscallManager
 
             _ = ProcessAddressSpaceSync.Mmap(sm.Mem, engine, targetAddr, length, sourceVma.Perms, flags,
                 clonedFile, offset, sourceVma.Name);
+            if (sourceVma.DontFork)
+                _ = ProcessAddressSpaceSync.MadviseForkInheritance(sm.Mem, engine, targetAddr, length, true);
             clonedFile = null; // ownership transferred to the new VmArea
             return 0;
         }

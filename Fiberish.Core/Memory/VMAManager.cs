@@ -25,19 +25,25 @@ public class VMAManager
     private readonly Dictionary<Inode, int> _mappedInodeRefCounts = [];
 
     private readonly List<CodeCacheResetEntry> _pendingCodeCacheResets = [];
+    private readonly HashSet<uint> _tbWpPages = [];
     private readonly List<VmArea> _vmas = [];
     private int _futexKeyRefCount = 1;
     private VmArea? _lastFaultVma;
     private long _mapSequence;
     private int _sharedRefCount = 1;
 
-    public VMAManager(VmBackingManager? backings = null)
+    public VMAManager(MemoryRuntimeContext memoryContext)
     {
-        Backings = backings ?? new VmBackingManager();
+        ArgumentNullException.ThrowIfNull(memoryContext);
+        MemoryContext = memoryContext;
+        PageMapping = new ProcessPageManager(memoryContext);
     }
 
-    public ExternalPageManager ExternalPages { get; } = new();
-    public VmBackingManager Backings { get; }
+    public ProcessPageManager PageMapping { get; }
+    internal ProcessAddressSpaceHandle? AddressSpaceHandle { get; private set; }
+    internal MemoryRuntimeContext MemoryContext { get; }
+
+    internal nuint AddressSpaceIdentity => AddressSpaceHandle?.Identity ?? 0;
 
     public long CurrentMapSequence => Interlocked.Read(ref _mapSequence);
 
@@ -110,6 +116,31 @@ public class VMAManager
             _pendingCodeCacheResets.RemoveRange(0, removeCount);
     }
 
+    internal void MarkTbWp(uint pageStart)
+    {
+        _tbWpPages.Add(pageStart & LinuxConstants.PageMask);
+    }
+
+    internal void UnmarkTbWp(uint pageStart)
+    {
+        _tbWpPages.Remove(pageStart & LinuxConstants.PageMask);
+    }
+
+    internal IReadOnlyList<uint> SnapshotTbWpPages()
+    {
+        if (_tbWpPages.Count == 0) return Array.Empty<uint>();
+        return _tbWpPages.ToArray();
+    }
+
+    internal void ClearTbWpRange(uint addr, uint len)
+    {
+        if (len == 0 || _tbWpPages.Count == 0) return;
+        var (start, endExclusive) = ComputePageAlignedRange(addr, len);
+        if (endExclusive <= start) return;
+
+        _tbWpPages.RemoveWhere(page => page >= start && page < endExclusive);
+    }
+
     private void CompactCodeCacheResetRanges(long sequence)
     {
         if (_pendingCodeCacheResets.Count == 0) return;
@@ -138,7 +169,55 @@ public class VMAManager
         }
 
         Clear(engine);
+        AddressSpaceHandle?.Dispose();
+        AddressSpaceHandle = null;
         return 0;
+    }
+
+    internal void BindAddressSpaceHandle(ProcessAddressSpaceHandle handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        if (AddressSpaceHandle == null)
+        {
+            AddressSpaceHandle = handle;
+            return;
+        }
+
+        if (AddressSpaceHandle.Identity == handle.Identity)
+        {
+            handle.Dispose();
+            return;
+        }
+
+        AddressSpaceHandle.Dispose();
+        AddressSpaceHandle = handle;
+    }
+
+    internal void BindOrAssertAddressSpaceHandle(Engine engine)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        if (AddressSpaceHandle == null)
+        {
+            AddressSpaceHandle = ProcessAddressSpaceHandle.CaptureAttachedEngine(engine);
+            return;
+        }
+
+        if (!AddressSpaceHandle.IsAttachedTo(engine))
+            throw new InvalidOperationException(
+                $"Engine MMU identity {engine.CurrentMmuIdentityInternal} does not match address-space MMU identity {AddressSpaceHandle.Identity}.");
+    }
+
+    internal bool TryAttachEngineToBoundAddressSpace(Engine engine)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        if (AddressSpaceHandle == null)
+            return false;
+
+        if (AddressSpaceHandle.IsAttachedTo(engine))
+            return true;
+
+        AddressSpaceHandle.AttachEngine(engine);
+        return true;
     }
 
     private static Inode? ResolveMappedInode(VmArea vma)
@@ -154,21 +233,28 @@ public class VMAManager
         return file?.OpenedInode;
     }
 
+    private static MappingBackedInode? ResolveCurrentFileMappingBacking(LinuxFile? file)
+    {
+        return ResolveCurrentFileBacking(file) as MappingBackedInode;
+    }
+
     private bool SyncFileBackedVmaMapping(VmArea vma)
     {
-        var backingInode = ResolveCurrentFileBacking(vma.File);
+        var backingInode = ResolveCurrentFileMappingBacking(vma.File);
         if (backingInode == null)
             return false;
 
-        var resolvedMapping = Backings.GetOrCreateMapping(backingInode);
+        var resolvedMapping = backingInode.AcquireMappingRef();
         if (ReferenceEquals(vma.VmMapping, resolvedMapping))
         {
             resolvedMapping.Release();
             return false;
         }
 
+        vma.VmMapping?.RemoveRmapAttachments(vma);
         vma.VmMapping?.Release();
         vma.VmMapping = resolvedMapping;
+        RegisterVmAreaMappingAttachment(vma);
         return true;
     }
 
@@ -189,11 +275,77 @@ public class VMAManager
         return (startPageIndex, endPageIndexExclusive);
     }
 
-    private static void ReleaseUnmappedObjectPages(VmArea vma, uint guestStart, uint guestEndExclusive)
+    private static (uint StartPageIndex, uint EndPageIndexExclusive) GetVmAreaPageRange(VmArea vma)
     {
-        if (guestStart >= guestEndExclusive) return;
+        if (vma.Length == 0)
+            return (0, 0);
+
+        var startPageIndex = vma.GetPageIndex(vma.Start);
+        return (startPageIndex, startPageIndex + vma.Length / LinuxConstants.PageSize);
+    }
+
+    private void RegisterVmAreaMappingAttachment(VmArea vma, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        if (vma.VmMapping == null || vma.Length == 0)
+            return;
+
+        var (startPageIndex, endPageIndexExclusive) = GetVmAreaPageRange(vma);
+        vma.VmMapping.AddRmapAttachment(this, vma, startPageIndex, endPageIndexExclusive, tbCohWorkSet);
+    }
+
+    private void RegisterVmAreaAnonAttachment(VmArea vma, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        if (vma.VmAnonVma == null || vma.Length == 0)
+            return;
+
+        var (startPageIndex, endPageIndexExclusive) = GetVmAreaPageRange(vma);
+        vma.VmAnonVma.AddRmapAttachment(this, vma, startPageIndex, endPageIndexExclusive, tbCohWorkSet);
+    }
+
+    private void RegisterVmAreaAttachments(VmArea vma, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        RegisterVmAreaMappingAttachment(vma, tbCohWorkSet);
+        RegisterVmAreaAnonAttachment(vma, tbCohWorkSet);
+    }
+
+    private static void UnregisterVmAreaAttachments(VmArea vma, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        vma.VmMapping?.RemoveRmapAttachments(vma, tbCohWorkSet);
+        vma.VmAnonVma?.RemoveRmapAttachments(vma, tbCohWorkSet);
+    }
+
+    private static void QueueUnmappedObjectPages(VmArea vma, uint guestStart, uint guestEndExclusive,
+        List<(AnonVma AnonVma, uint StartPageIndex, uint EndPageIndexExclusive)> pendingObjectPageReleases)
+    {
+        ArgumentNullException.ThrowIfNull(pendingObjectPageReleases);
+        if (guestStart >= guestEndExclusive || vma.VmAnonVma == null)
+            return;
+
         var (startPageIndex, endPageIndexExclusive) = GetObjectPageRange(vma, guestStart, guestEndExclusive);
-        vma.VmAnonVma?.RemovePagesInRange(startPageIndex, endPageIndexExclusive);
+        if (startPageIndex >= endPageIndexExclusive)
+            return;
+
+        vma.VmAnonVma.AddRef();
+        pendingObjectPageReleases.Add((vma.VmAnonVma, startPageIndex, endPageIndexExclusive));
+    }
+
+    private static void ReleasePendingObjectPages(
+        List<(AnonVma AnonVma, uint StartPageIndex, uint EndPageIndexExclusive)>? pendingObjectPageReleases,
+        bool releasePages)
+    {
+        if (pendingObjectPageReleases == null)
+            return;
+
+        foreach (var (anonVma, startPageIndex, endPageIndexExclusive) in pendingObjectPageReleases)
+            try
+            {
+                if (releasePages)
+                    anonVma.RemovePagesInRange(startPageIndex, endPageIndexExclusive);
+            }
+            finally
+            {
+                anonVma.Release();
+            }
     }
 
     private static uint GetVmaPageIndex(VmArea vma, uint guestPageStart)
@@ -201,18 +353,120 @@ public class VMAManager
         return vma.GetPageIndex(guestPageStart);
     }
 
-    private static MappedPageBinding CreateResolvedPageBinding(VmArea vma, uint pageIndex, IntPtr pagePtr)
+    internal void CollectManagedHostPagesInRange(uint addr, uint len, HashSet<IntPtr> output)
     {
-        if (ZeroPageProvider.IsZeroPage(pagePtr))
-            return MappedPageBinding.FromRaw(pagePtr);
+        ArgumentNullException.ThrowIfNull(output);
+        if (len == 0) return;
 
+        var endExclusive = ComputeRangeEnd(addr, len);
+        foreach (var vma in FindVmAreasInRange(addr, endExclusive))
+        {
+            var overlapStart = Math.Max(vma.Start, addr);
+            var overlapEnd = Math.Min(vma.End, endExclusive);
+            CollectHostPagesForVmaRange(vma, overlapStart, overlapEnd, output);
+        }
+    }
+
+    private static void CollectHostPagesForVmaRange(VmArea vma, uint guestStart, uint guestEndExclusive,
+        HashSet<IntPtr> output)
+    {
+        ArgumentNullException.ThrowIfNull(vma);
+        ArgumentNullException.ThrowIfNull(output);
+        if (guestStart >= guestEndExclusive) return;
+
+        var startPage = guestStart & LinuxConstants.PageMask;
+        var endPageExclusive = (guestEndExclusive + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
+        for (var page = startPage; page < endPageExclusive; page += LinuxConstants.PageSize)
+        {
+            var pageIndex = vma.GetPageIndex(page);
+            var hostPagePtr = vma.VmAnonVma?.PeekPage(pageIndex) ?? vma.VmMapping?.PeekPage(pageIndex) ?? IntPtr.Zero;
+            if (hostPagePtr != IntPtr.Zero)
+                output.Add(hostPagePtr);
+        }
+    }
+
+    private void UpdateTbCohRolesForVmaRange(VmArea vma, uint guestStart, uint guestEndExclusive, Protection oldPerms,
+        Protection newPerms, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        if (guestStart >= guestEndExclusive)
+            return;
+        if (((oldPerms ^ newPerms) & (Protection.Exec | Protection.Write)) == 0)
+            return;
+
+        var startPage = guestStart & LinuxConstants.PageMask;
+        var endPageExclusive = (guestEndExclusive + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
+        for (var page = startPage; page < endPageExclusive; page += LinuxConstants.PageSize)
+        {
+            var pageIndex = vma.GetPageIndex(page);
+            IntPtr hostPagePtr;
+            HostPageOwnerKind ownerKind;
+            if ((hostPagePtr = vma.VmAnonVma?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero)
+            {
+                ownerKind = HostPageOwnerKind.AnonVma;
+            }
+            else if ((hostPagePtr = vma.VmMapping?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero)
+            {
+                ownerKind = HostPageOwnerKind.AddressSpace;
+            }
+            else
+            {
+                continue;
+            }
+
+            var changed = MemoryContext.HostPages.UpdateTbCohRolesForRmapRef(hostPagePtr, this, vma, ownerKind, pageIndex,
+                page, oldPerms, newPerms);
+            tbCohWorkSet?.AddIfChanged(hostPagePtr, changed);
+        }
+    }
+
+    private void RebindRmapRefsForVmaRange(VmArea sourceVma, VmArea targetVma, uint guestStart, uint guestEndExclusive,
+        Protection oldPerms, Protection newPerms, TbCohWorkSet? tbCohWorkSet = null)
+    {
+        if (guestStart >= guestEndExclusive)
+            return;
+
+        var startPage = guestStart & LinuxConstants.PageMask;
+        var endPageExclusive = (guestEndExclusive + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
+        for (var page = startPage; page < endPageExclusive; page += LinuxConstants.PageSize)
+        {
+            var pageIndex = sourceVma.GetPageIndex(page);
+            IntPtr hostPagePtr;
+            HostPageOwnerKind ownerKind;
+            if ((hostPagePtr = sourceVma.VmAnonVma?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero)
+            {
+                ownerKind = HostPageOwnerKind.AnonVma;
+            }
+            else if ((hostPagePtr = sourceVma.VmMapping?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero)
+            {
+                ownerKind = HostPageOwnerKind.AddressSpace;
+            }
+            else
+            {
+                continue;
+            }
+
+            var changed = MemoryContext.HostPages.RebindRmapRef(hostPagePtr, this, sourceVma, targetVma, ownerKind,
+                pageIndex, page, oldPerms, newPerms);
+            tbCohWorkSet?.AddIfChanged(hostPagePtr, changed);
+        }
+    }
+
+    private void ResetVmAreaAttachmentsForSplit(VmArea retainedVma, VmArea? extraVma0 = null, VmArea? extraVma1 = null)
+    {
+        retainedVma.VmMapping?.ResetRmapAttachmentsForSplit(this, retainedVma, extraVma0, extraVma1);
+        retainedVma.VmAnonVma?.ResetRmapAttachmentsForSplit(this, retainedVma, extraVma0, extraVma1);
+    }
+
+    private MappedPageBinding CreateResolvedPageBinding(VmArea vma, uint pageIndex, IntPtr pagePtr)
+    {
         if (vma.VmAnonVma?.PeekVmPage(pageIndex) is { } privatePage && privatePage.Ptr == pagePtr)
             return MappedPageBinding.FromAnonVmaPage(vma.VmAnonVma, pageIndex, privatePage);
 
         if (vma.VmMapping?.PeekVmPage(pageIndex) is { } sharedPage && sharedPage.Ptr == pagePtr)
             return MappedPageBinding.FromAddressSpacePage(vma.VmMapping, pageIndex, sharedPage);
 
-        return MappedPageBinding.FromRaw(pagePtr);
+        throw new InvalidOperationException(
+            $"Failed to resolve managed page binding for VMA '{vma.Name}' pageIndex={pageIndex} ptr={pagePtr}.");
     }
 
     private void TrackMappedInodeOnVmaAdded(VmArea vma)
@@ -248,6 +502,8 @@ public class VMAManager
 
     private void InsertVmaSorted(VmArea vma)
     {
+        ValidateVmaBindings(vma);
+
         var left = 0;
         var right = _vmas.Count - 1;
         var insertIndex = _vmas.Count;
@@ -268,6 +524,18 @@ public class VMAManager
 
         _vmas.Insert(insertIndex, vma);
         TrackMappedInodeOnVmaAdded(vma);
+    }
+
+    private static void ValidateVmaBindings(VmArea vma)
+    {
+        if ((vma.Flags & MapFlags.Shared) == 0)
+            return;
+
+        if (vma.File?.OpenedInode != null)
+            return;
+
+        VfsDebugTrace.FailInvariant(
+            $"Shared VMA missing file backing start=0x{vma.Start:X8} end=0x{vma.End:X8} flags={vma.Flags} perms={vma.Perms}");
     }
 
     public VmArea? FindVmArea(uint addr)
@@ -331,6 +599,67 @@ public class VMAManager
             visitor(_vmas[i]);
     }
 
+    private bool TryGetVmAreaWindow(uint start, uint end, out int startIndex, out int endIndexExclusive)
+    {
+        startIndex = 0;
+        endIndexExclusive = 0;
+        if (start >= end || _vmas.Count == 0)
+            return false;
+
+        var left = 0;
+        var right = _vmas.Count - 1;
+        var firstMatch = _vmas.Count;
+
+        while (left <= right)
+        {
+            var mid = left + (right - left) / 2;
+            if (_vmas[mid].End > start)
+            {
+                firstMatch = mid;
+                right = mid - 1;
+            }
+            else
+            {
+                left = mid + 1;
+            }
+        }
+
+        if (firstMatch == _vmas.Count || _vmas[firstMatch].Start >= end)
+            return false;
+
+        var lastExclusive = firstMatch;
+        while (lastExclusive < _vmas.Count && _vmas[lastExclusive].Start < end)
+            lastExclusive++;
+
+        startIndex = firstMatch;
+        endIndexExclusive = lastExclusive;
+        return true;
+    }
+
+    private void ReplaceVmaWindow(int startIndex, int removeCount, IReadOnlyList<VmArea> replacements)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startIndex);
+        ArgumentOutOfRangeException.ThrowIfNegative(removeCount);
+        ArgumentNullException.ThrowIfNull(replacements);
+
+        var commonCount = Math.Min(removeCount, replacements.Count);
+        for (var i = 0; i < commonCount; i++)
+            _vmas[startIndex + i] = replacements[i];
+
+        var removeTailCount = removeCount - commonCount;
+        if (removeTailCount > 0)
+            _vmas.RemoveRange(startIndex + commonCount, removeTailCount);
+
+        var insertTailCount = replacements.Count - commonCount;
+        if (insertTailCount > 0)
+        {
+            var tail = new List<VmArea>(insertTailCount);
+            for (var i = commonCount; i < replacements.Count; i++)
+                tail.Add(replacements[i]);
+            _vmas.InsertRange(startIndex + commonCount, tail);
+        }
+    }
+
     private static uint ComputeRangeEnd(uint addr, uint len)
     {
         var end = unchecked(addr + len);
@@ -363,7 +692,7 @@ public class VMAManager
         if (len == 0) return;
         var (start, endExclusive) = ComputePageAlignedRange(addr, len);
         for (var page = start; page < endExclusive; page += LinuxConstants.PageSize)
-            if (ExternalPages.TryGet((uint)page, out var ptr))
+            if (PageMapping.TryGet((uint)page, out var ptr))
                 throw new InvalidOperationException(
                     $"{source}: stale external page mapping remains at 0x{page:x8}, ptr=0x{ptr.ToInt64():x}");
     }
@@ -409,7 +738,7 @@ public class VMAManager
         if (invalidateCodeRange)
             engine.ResetCodeCacheByRange(addr, len);
         engine.MemUnmap(addr, len);
-        ExternalPages.ReleaseRange(addr, len, preserveOwnerBinding);
+        PageMapping.ReleaseRange(addr, len, preserveOwnerBinding);
         AssertExternalPagesReleasedForRange(addr, len, "TearDownNativeMappings");
     }
 
@@ -441,7 +770,7 @@ public class VMAManager
                     if ((mapping.Flags & X86Native.PageMappingFlags.External) == 0) continue;
                     var pageIndex = GetVmaPageIndex(vma, mapping.GuestPage);
                     var binding = CreateResolvedPageBinding(vma, pageIndex, mapping.HostPage);
-                    ExternalPages.AddBinding(mapping.GuestPage, binding, out _);
+                    PageMapping.AddBinding(mapping.GuestPage, binding, out _);
                 }
 
                 cursor += chunkLen;
@@ -486,6 +815,71 @@ public class VMAManager
         return ranges;
     }
 
+    private List<NativeRange> CollectExecutableFileContentRanges(Inode inode, long start, long len)
+    {
+        var ranges = new List<NativeRange>();
+        if (len <= 0) return ranges;
+
+        long end;
+        try
+        {
+            end = checked(start + len);
+        }
+        catch (OverflowException)
+        {
+            end = long.MaxValue;
+        }
+
+        foreach (var vma in _vmas)
+        {
+            if ((vma.Perms & Protection.Exec) == 0) continue;
+            if (!ReferenceEquals(ResolveCurrentFileBacking(vma.File), inode)) continue;
+
+            var mappingStart = vma.Offset;
+            long mappingEnd;
+            try
+            {
+                mappingEnd = checked(vma.Offset + (long)vma.Length);
+            }
+            catch (OverflowException)
+            {
+                mappingEnd = long.MaxValue;
+            }
+
+            var overlapStart = Math.Max(start, mappingStart);
+            var overlapEnd = Math.Min(end, mappingEnd);
+            if (overlapStart >= overlapEnd) continue;
+
+            var guestStart = vma.Start + (uint)(overlapStart - mappingStart);
+            var guestLen = (uint)(overlapEnd - overlapStart);
+            ranges.Add(new NativeRange(guestStart, guestLen));
+        }
+
+        MergeRangesInPlace(ranges);
+        return ranges;
+    }
+
+    public void NotifyFileContentChanged(Inode inode, long start, long len, IReadOnlyList<Engine> engines)
+    {
+        var ranges = CollectExecutableFileContentRanges(inode, start, len);
+        if (ranges.Count == 0)
+            return;
+
+        var sequence = BumpMapSequence();
+        foreach (var range in ranges)
+            RecordCodeCacheResetRange(sequence, range.Start, range.Length);
+
+        if (engines.Count == 0)
+            return;
+
+        foreach (var engine in engines)
+        {
+            foreach (var range in ranges)
+                engine.ResetCodeCacheByRange(range.Start, range.Length);
+            engine.AddressSpaceMapSequenceSeen = sequence;
+        }
+    }
+
     public void OnFileTruncate(Inode inode, long newSize, Engine engine)
     {
         OnFileTruncate(inode, newSize, [engine]);
@@ -510,7 +904,7 @@ public class VMAManager
 
         var primary = engines[0];
         foreach (var engine in engines)
-            if (engine.CurrentMmuIdentity != primary.CurrentMmuIdentity)
+            if (engine.CurrentMmuIdentityInternal != primary.CurrentMmuIdentityInternal)
                 throw new InvalidOperationException(
                     "OnFileTruncate requires all engines in the same address space to share one MMU core.");
 
@@ -577,6 +971,12 @@ public class VMAManager
     public uint Mmap(uint addr, uint len, Protection perms, MapFlags flags, LinuxFile? file, long offset,
         string name, Engine engine)
     {
+        return Mmap(addr, len, perms, flags, file, offset, name, engine, null);
+    }
+
+    internal uint Mmap(uint addr, uint len, Protection perms, MapFlags flags, LinuxFile? file, long offset,
+        string name, Engine engine, TbCohWorkSet? tbCohWorkSet)
+    {
         // Align to 4k
         if ((addr & LinuxConstants.PageOffsetMask) != 0)
             throw new ArgumentException("Address not aligned");
@@ -585,6 +985,9 @@ public class VMAManager
         len = (len + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
         if (len == 0)
             throw new ArgumentException("Mapping length must be non-zero", nameof(len));
+
+        var isFixedNoReplace = (flags & MapFlags.FixedNoReplace) != 0;
+        var isFixed = (flags & MapFlags.Fixed) != 0 || isFixedNoReplace;
 
         if (addr == 0)
         {
@@ -607,7 +1010,18 @@ public class VMAManager
             throw new OutOfMemoryException("Mapping exceeds user task address space");
 
         if (CheckOverlap(addr, end))
-            throw new InvalidOperationException("Overlap detected");
+        {
+            if (isFixed)
+                throw new InvalidOperationException("Overlap detected");
+
+            // Linux treats a non-MAP_FIXED address as a hint. If the hinted range is busy,
+            // the kernel is free to place the mapping elsewhere instead of failing.
+            addr = FindFreeRegion(len);
+            if (addr == 0)
+                throw new OutOfMemoryException("Execution out of memory");
+
+            end = checked(addr + len);
+        }
 
         var isShared = (flags & MapFlags.Shared) != 0;
         var isPrivate = (flags & MapFlags.Private) != 0;
@@ -616,62 +1030,104 @@ public class VMAManager
         ulong vmPgoff = 0;
         VmaFileMapping? fileMapping = null;
 
-        if (file == null)
+        LinuxFile? anonymousSharedFile = null;
+        try
         {
-            sharedObj = isShared ? Backings.CreateSharedAnonymous() : null;
+            if (file == null)
+            {
+                if (isShared)
+                {
+                    // Linux models MAP_SHARED|MAP_ANONYMOUS with an internal shmem/tmpfs backing object.
+                    anonymousSharedFile = MemoryContext.CreateSharedAnonymousMappingFile(len);
+                    file = anonymousSharedFile;
+                    sharedObj = ResolveCurrentFileMappingBacking(file)!.AcquireMappingRef();
+                    fileMapping = new VmaFileMapping(file);
+                }
+                else if (isPrivate)
+                {
+                    sharedObj = MemoryContext.AcquireZeroMappingRef();
+                }
+            }
+            else if (isShared)
+            {
+                // MAP_SHARED file: share the inode's global page cache
+                sharedObj = ResolveCurrentFileMappingBacking(file)!.AcquireMappingRef();
+                vmPgoff = (ulong)(offset / LinuxConstants.PageSize);
+                fileMapping = new VmaFileMapping(file);
+            }
+            else
+            {
+                // MAP_PRIVATE file: clean reads come from inode mapping, private COW pages are created lazily.
+                sharedObj = ResolveCurrentFileMappingBacking(file)!.AcquireMappingRef();
+                vmPgoff = (ulong)(offset / LinuxConstants.PageSize);
+                fileMapping = new VmaFileMapping(file);
+            }
+
+            var vma = new VmArea
+            {
+                Start = addr,
+                End = end,
+                Perms = perms,
+                Flags = flags,
+                FileMapping = fileMapping,
+                Offset = offset,
+                VmPgoff = vmPgoff,
+                DontFork = false,
+                Name = name,
+                VmMapping = sharedObj,
+                VmAnonVma = privateObj
+            };
+
+            InsertVmaSorted(vma);
+            RegisterVmAreaAttachments(vma, tbCohWorkSet);
+            anonymousSharedFile = null;
+            return addr;
         }
-        else if (isShared)
+        catch
         {
-            // MAP_SHARED file: share the inode's global page cache
-            sharedObj = Backings.GetOrCreateMapping(ResolveCurrentFileBacking(file)!);
-            vmPgoff = (ulong)(offset / LinuxConstants.PageSize);
-            fileMapping = new VmaFileMapping(file);
+            anonymousSharedFile?.Close();
+            throw;
         }
-        else
-        {
-            // MAP_PRIVATE file: clean reads come from inode mapping, private COW pages are created lazily.
-            sharedObj = Backings.GetOrCreateMapping(ResolveCurrentFileBacking(file)!);
-            vmPgoff = (ulong)(offset / LinuxConstants.PageSize);
-            fileMapping = new VmaFileMapping(file);
-        }
-
-
-        var vma = new VmArea
-        {
-            Start = addr,
-            End = end,
-            Perms = perms,
-            Flags = flags,
-            FileMapping = fileMapping,
-            Offset = offset,
-            VmPgoff = vmPgoff,
-            Name = name,
-            VmMapping = sharedObj,
-            VmAnonVma = privateObj
-        };
-
-        InsertVmaSorted(vma);
-
-        return addr;
     }
 
     public VMAManager Clone()
     {
-        var newMM = new VMAManager(Backings);
+        return Clone(out _);
+    }
+
+    internal VMAManager Clone(out List<NativeRange> skippedDontForkRanges)
+    {
+        skippedDontForkRanges = [];
+        var newMM = new VMAManager(MemoryContext);
         foreach (var vma in _vmas)
         {
+            if (vma.DontFork)
+            {
+                if (vma.Length != 0)
+                    skippedDontForkRanges.Add(new NativeRange(vma.Start, vma.Length));
+                continue;
+            }
+
             var cloned = vma.Clone();
             newMM._vmas.Add(cloned);
             newMM.TrackMappedInodeOnVmaAdded(cloned);
+            newMM.RegisterVmAreaAttachments(cloned);
         }
 
-        foreach (var pageAddr in ExternalPages.SnapshotMappedPages())
-        {
-            if (!ExternalPages.TryGetBinding(pageAddr, out var binding) || binding == null) continue;
+        if (skippedDontForkRanges.Count > 1)
+            MergeRangesInPlace(skippedDontForkRanges);
 
+        foreach (var pageAddr in PageMapping.SnapshotMappedPages())
+        {
+            if (!PageMapping.TryGetBinding(pageAddr, out var bindingNullable) || !bindingNullable.HasValue) continue;
+
+            var binding = bindingNullable.Value;
             var clonedVma = newMM.FindVmArea(pageAddr);
             if (clonedVma == null)
             {
+                if (FindVmArea(pageAddr)?.DontFork == true)
+                    continue;
+
                 throw new InvalidOperationException(
                     $"Clone external binding lost VMA context: page=0x{pageAddr:X8}, owner={binding.OwnerKind}");
             }
@@ -680,23 +1136,280 @@ public class VMAManager
             MappedPageBinding clonedBinding;
             if (binding.OwnerKind == MappedPageOwnerKind.AnonVma &&
                 clonedVma.VmAnonVma?.PeekVmPage(pageIndex) is { } anonPage)
-            {
                 clonedBinding = MappedPageBinding.FromAnonVmaPage(clonedVma.VmAnonVma, pageIndex, anonPage);
-            }
             else if (binding.OwnerKind == MappedPageOwnerKind.AddressSpace &&
                      clonedVma.VmMapping?.PeekVmPage(pageIndex) is { } sharedPage)
-            {
                 clonedBinding = MappedPageBinding.FromAddressSpacePage(clonedVma.VmMapping, pageIndex, sharedPage);
+            else
+                throw new InvalidOperationException(
+                    $"Clone encountered unmanaged page binding owner={binding.OwnerKind} page=0x{pageAddr:X8}.");
+
+            _ = newMM.PageMapping.AddBinding(pageAddr, clonedBinding, out _);
+        }
+        return newMM;
+    }
+
+    public int MadviseForkInheritance(uint addr, uint len, bool dontFork)
+    {
+        if (len == 0) return 0;
+
+        uint end;
+        try
+        {
+            end = checked(addr + len);
+        }
+        catch (OverflowException)
+        {
+            return -(int)Errno.ENOMEM;
+        }
+
+        var vmas = FindVmAreasInRange(addr, end);
+        if (vmas.Count == 0) return -(int)Errno.ENOMEM;
+
+        vmas.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var cursor = addr;
+        foreach (var vma in vmas)
+        {
+            if (vma.Start > cursor) return -(int)Errno.ENOMEM;
+            if (vma.End > cursor) cursor = vma.End;
+            if (cursor >= end) break;
+        }
+
+        if (cursor < end) return -(int)Errno.ENOMEM;
+
+        if (!TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
+            return 0;
+
+        var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
+        List<VmArea>? addedVmas = null;
+
+        for (var i = startIndex; i < endIndexExclusive; i++)
+        {
+            var vma = _vmas[i];
+            var overlapStart = Math.Max(vma.Start, addr);
+            var overlapEnd = Math.Min(vma.End, end);
+            if (overlapStart >= overlapEnd)
+                continue;
+
+            var oldStart = vma.Start;
+            var oldEnd = vma.End;
+            var oldOffset = vma.Offset;
+            var oldDontFork = vma.DontFork;
+
+            if (overlapStart == oldStart && overlapEnd == oldEnd)
+            {
+                vma.DontFork = dontFork;
+                replacements.Add(vma);
+                continue;
+            }
+
+            var midDiff = (long)overlapStart - oldStart;
+            var originalFileMapping = vma.FileMapping;
+            var mid = new VmArea
+            {
+                Start = overlapStart,
+                End = overlapEnd,
+                Perms = vma.Perms,
+                Flags = vma.Flags,
+                FileMapping = null,
+                Offset = vma.File != null ? oldOffset + midDiff : 0,
+                VmPgoff = vma.GetPageIndex(overlapStart),
+                DontFork = dontFork,
+                Name = vma.Name,
+                VmMapping = vma.VmMapping,
+                VmAnonVma = ShareVmAnonVmaForSplit(vma),
+                SyntheticZeroStart = vma.SyntheticZeroStart,
+                SyntheticZeroEnd = vma.SyntheticZeroEnd
+            };
+            vma.VmMapping?.AddRef();
+            mid.TrimSyntheticZeroRangeToBounds();
+
+            var hasLeft = overlapStart > oldStart;
+            var hasRight = overlapEnd < oldEnd;
+            mid.FileMapping = hasLeft ? originalFileMapping?.AddRef() : originalFileMapping;
+
+            if (hasLeft)
+            {
+                vma.Start = oldStart;
+                vma.End = overlapStart;
+                vma.DontFork = oldDontFork;
+                vma.TrimSyntheticZeroRangeToBounds();
+            }
+
+            VmArea? right = null;
+            if (hasRight)
+            {
+                var rightDiff = (long)overlapEnd - oldStart;
+                right = new VmArea
+                {
+                    Start = overlapEnd,
+                    End = oldEnd,
+                    Perms = vma.Perms,
+                    Flags = vma.Flags,
+                    FileMapping = originalFileMapping?.AddRef(),
+                    Offset = vma.File != null ? oldOffset + rightDiff : 0,
+                    VmPgoff = vma.GetPageIndex(overlapEnd),
+                    DontFork = oldDontFork,
+                    Name = vma.Name,
+                    VmMapping = vma.VmMapping,
+                    VmAnonVma = ShareVmAnonVmaForSplit(vma),
+                    SyntheticZeroStart = vma.SyntheticZeroStart,
+                    SyntheticZeroEnd = vma.SyntheticZeroEnd
+                };
+                vma.VmMapping?.AddRef();
+                right.TrimSyntheticZeroRangeToBounds();
+            }
+
+            if (!hasLeft)
+            {
+                var oldPrivate = vma.VmAnonVma;
+                vma.Start = mid.Start;
+                vma.End = mid.End;
+                vma.Perms = mid.Perms;
+                vma.FileMapping = mid.FileMapping;
+                vma.Offset = mid.Offset;
+                vma.VmPgoff = mid.VmPgoff;
+                vma.DontFork = mid.DontFork;
+                vma.Name = mid.Name;
+                vma.VmMapping = mid.VmMapping;
+                vma.VmAnonVma = mid.VmAnonVma;
+                vma.SyntheticZeroStart = mid.SyntheticZeroStart;
+                vma.SyntheticZeroEnd = mid.SyntheticZeroEnd;
+                mid.VmAnonVma = null;
+                mid.FileMapping = null;
+                mid.VmMapping?.Release();
+                oldPrivate?.Release();
+
+                replacements.Add(vma);
+                if (right != null)
+                {
+                    replacements.Add(right);
+                    (addedVmas ??= []).Add(right);
+                }
             }
             else
             {
-                clonedBinding = MappedPageBinding.FromRaw(binding.Ptr);
+                replacements.Add(vma);
+                replacements.Add(mid);
+                (addedVmas ??= []).Add(mid);
+                if (right != null)
+                {
+                    replacements.Add(right);
+                    addedVmas.Add(right);
+                }
             }
 
-            _ = newMM.ExternalPages.AddBinding(pageAddr, clonedBinding, out _);
+            if (hasLeft)
+                RebindRmapRefsForVmaRange(vma, mid, overlapStart, overlapEnd, vma.Perms, vma.Perms);
+
+            if (right != null)
+                RebindRmapRefsForVmaRange(vma, right, overlapEnd, oldEnd, vma.Perms, vma.Perms);
+
+            ResetVmAreaAttachmentsForSplit(vma, hasLeft ? mid : right, hasLeft ? right : null);
         }
 
-        return newMM;
+        ReplaceVmaWindow(startIndex, endIndexExclusive - startIndex, replacements);
+
+        if (addedVmas != null)
+            foreach (var vma in addedVmas)
+                TrackMappedInodeOnVmaAdded(vma);
+
+        return 0;
+    }
+
+    public int MadviseDontNeed(uint addr, uint len, Engine engine, out bool resetCodeCacheRange)
+    {
+        resetCodeCacheRange = false;
+        if (len == 0) return 0;
+
+        uint end;
+        try
+        {
+            end = checked(addr + len);
+        }
+        catch (OverflowException)
+        {
+            return -(int)Errno.ENOMEM;
+        }
+
+        var vmas = FindVmAreasInRange(addr, end);
+        if (vmas.Count == 0) return -(int)Errno.ENOMEM;
+
+        vmas.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var cursor = addr;
+        foreach (var vma in vmas)
+        {
+            if (vma.Start > cursor) return -(int)Errno.ENOMEM;
+            if (vma.End > cursor) cursor = vma.End;
+            if (cursor >= end) break;
+        }
+
+        if (cursor < end) return -(int)Errno.ENOMEM;
+        if (!TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
+            return 0;
+
+        List<(AnonVma AnonVma, uint StartPageIndex, uint EndPageIndexExclusive)>? pendingObjectPageReleases = null;
+        HashSet<IntPtr>? tbCohHostPages = null;
+
+        for (var i = startIndex; i < endIndexExclusive; i++)
+        {
+            var vma = _vmas[i];
+            var overlapStart = Math.Max(vma.Start, addr);
+            var overlapEnd = Math.Min(vma.End, end);
+            if (overlapStart >= overlapEnd)
+                continue;
+
+            if ((vma.Perms & Protection.Exec) != 0)
+                resetCodeCacheRange = true;
+
+            var anonVma = vma.VmAnonVma;
+            if ((vma.Flags & MapFlags.Private) == 0 || anonVma == null)
+                continue;
+
+            var (startPageIndex, endPageIndexExclusive) = GetObjectPageRange(vma, overlapStart, overlapEnd);
+            if (startPageIndex >= endPageIndexExclusive)
+                continue;
+
+            for (var pageIndex = startPageIndex; pageIndex < endPageIndexExclusive; pageIndex++)
+            {
+                var privatePagePtr = anonVma.PeekPage(pageIndex);
+                if (privatePagePtr == IntPtr.Zero)
+                    continue;
+
+                (tbCohHostPages ??= new HashSet<IntPtr>()).Add(privatePagePtr);
+                var sharedPagePtr = vma.VmMapping?.PeekPage(pageIndex) ?? IntPtr.Zero;
+                if (sharedPagePtr != IntPtr.Zero)
+                    tbCohHostPages.Add(sharedPagePtr);
+            }
+
+            anonVma.AddRef();
+            (pendingObjectPageReleases ??= []).Add((anonVma, startPageIndex, endPageIndexExclusive));
+        }
+
+        var nativeMappingsTornDown = false;
+        try
+        {
+            TearDownNativeMappings(
+                engine,
+                addr,
+                len,
+                false,
+                resetCodeCacheRange,
+                true,
+                preserveOwnerBinding: pendingObjectPageReleases != null);
+            nativeMappingsTornDown = true;
+        }
+        finally
+        {
+            ReleasePendingObjectPages(pendingObjectPageReleases, nativeMappingsTornDown);
+        }
+
+        ClearTbWpRange(addr, len);
+        if (tbCohHostPages != null)
+            foreach (var hostPagePtr in tbCohHostPages)
+                TbCoh.ApplyWx(MemoryContext, hostPagePtr);
+
+        return 0;
     }
 
     /// <summary>
@@ -705,11 +1418,14 @@ public class VMAManager
     internal void AddVmaInternal(VmArea vma)
     {
         InsertVmaSorted(vma);
+        RegisterVmAreaAttachments(vma);
     }
 
     public void Munmap(uint addr, uint length, Engine engine)
     {
         if (length == 0) return;
+        var unmappedHostPages = new HashSet<IntPtr>();
+        List<(AnonVma AnonVma, uint StartPageIndex, uint EndPageIndexExclusive)>? pendingObjectPageReleases = null;
         uint end;
         try
         {
@@ -720,98 +1436,164 @@ public class VMAManager
             return;
         }
 
-        for (var i = 0; i < _vmas.Count; i++)
+        if (TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
         {
-            var vma = _vmas[i];
+            var replacements = new List<VmArea>(endIndexExclusive - startIndex + 1);
+            List<VmArea>? removedVmas = null;
+            List<VmArea>? addedVmas = null;
+            List<VmArea>? registerAfter = null;
+            List<VmArea>? releaseAfter = null;
 
-            // No intersection
-            if (end <= vma.Start || addr >= vma.End)
-                continue;
-
-            // Full removal
-            if (addr <= vma.Start && end >= vma.End)
+            for (var i = startIndex; i < endIndexExclusive; i++)
             {
-                SyncVmArea(vma, engine, vma.Start, vma.End);
-                ReleaseUnmappedObjectPages(vma, vma.Start, vma.End);
-                if (ReferenceEquals(_lastFaultVma, vma)) _lastFaultVma = null;
-                vma.VmMapping?.Release();
-                vma.VmAnonVma?.Release();
-                vma.FileMapping?.Release();
-                TrackMappedInodeOnVmaRemoved(vma);
-                _vmas.RemoveAt(i--);
-                continue;
-            }
+                var vma = _vmas[i];
+                DebugAssert(end > vma.Start && addr < vma.End,
+                    $"TryGetVmAreaWindow returned non-overlapping VMA start=0x{vma.Start:X8} end=0x{vma.End:X8}.");
 
-            // Split (Middle removal)
-            if (addr > vma.Start && end < vma.End)
-            {
-                SyncVmArea(vma, engine, addr, end);
-                ReleaseUnmappedObjectPages(vma, addr, end);
-                var tailStart = end;
-                var tailEnd = vma.End;
-                long tailOffset = 0;
-                if (vma.File != null)
+                // Full removal
+                if (addr <= vma.Start && end >= vma.End)
                 {
-                    long diff = tailStart - vma.Start;
-                    tailOffset = vma.Offset + diff;
+                    SyncVmArea(vma, engine, vma.Start, vma.End);
+                    CollectHostPagesForVmaRange(vma, vma.Start, vma.End, unmappedHostPages);
+                    QueueUnmappedObjectPages(vma, vma.Start, vma.End, pendingObjectPageReleases ??= []);
+                    UnregisterVmAreaAttachments(vma);
+                    if (ReferenceEquals(_lastFaultVma, vma)) _lastFaultVma = null;
+                    (removedVmas ??= []).Add(vma);
+                    (releaseAfter ??= []).Add(vma);
+                    continue;
                 }
 
-                var tailVmArea = new VmArea
+                // Split (Middle removal)
+                if (addr > vma.Start && end < vma.End)
                 {
-                    Start = tailStart,
-                    End = tailEnd,
-                    Perms = vma.Perms,
-                    Flags = vma.Flags,
-                    FileMapping = vma.FileMapping?.AddRef(),
-                    Offset = tailOffset,
-                    Name = vma.Name,
-                    VmMapping = vma.VmMapping,
-                    VmAnonVma = ShareVmAnonVmaForSplit(vma),
-                    VmPgoff = vma.GetPageIndex(tailStart)
-                };
-                vma.VmMapping?.AddRef();
+                    SyncVmArea(vma, engine, addr, end);
+                    CollectHostPagesForVmaRange(vma, addr, end, unmappedHostPages);
+                    QueueUnmappedObjectPages(vma, addr, end, pendingObjectPageReleases ??= []);
+                    UnregisterVmAreaAttachments(vma);
+                    var tailStart = end;
+                    var tailEnd = vma.End;
+                    long tailOffset = 0;
+                    if (vma.File != null)
+                    {
+                        long diff = tailStart - vma.Start;
+                        tailOffset = vma.Offset + diff;
+                    }
 
-                _vmas.Insert(i + 1, tailVmArea);
-                TrackMappedInodeOnVmaAdded(tailVmArea);
+                    var tailVmArea = new VmArea
+                    {
+                        Start = tailStart,
+                        End = tailEnd,
+                        Perms = vma.Perms,
+                        Flags = vma.Flags,
+                        FileMapping = vma.FileMapping?.AddRef(),
+                        Offset = tailOffset,
+                        Name = vma.Name,
+                        VmMapping = vma.VmMapping,
+                        VmAnonVma = ShareVmAnonVmaForSplit(vma),
+                        VmPgoff = vma.GetPageIndex(tailStart),
+                        DontFork = vma.DontFork,
+                        SyntheticZeroStart = vma.SyntheticZeroStart,
+                        SyntheticZeroEnd = vma.SyntheticZeroEnd
+                    };
+                    vma.VmMapping?.AddRef();
+                    tailVmArea.TrimSyntheticZeroRangeToBounds();
 
-                vma.End = addr;
+                    vma.End = addr;
+                    vma.TrimSyntheticZeroRangeToBounds();
+                    replacements.Add(vma);
+                    replacements.Add(tailVmArea);
+                    (addedVmas ??= []).Add(tailVmArea);
+                    (registerAfter ??= []).Add(vma);
+                    registerAfter.Add(tailVmArea);
+                    continue;
+                }
 
-                continue;
+                // Head removal
+                if (addr <= vma.Start && end < vma.End)
+                {
+                    SyncVmArea(vma, engine, vma.Start, end);
+                    CollectHostPagesForVmaRange(vma, vma.Start, end, unmappedHostPages);
+                    QueueUnmappedObjectPages(vma, vma.Start, end, pendingObjectPageReleases ??= []);
+                    UnregisterVmAreaAttachments(vma);
+                    var diff = end - vma.Start;
+                    var newVmPgoff = vma.GetPageIndex(end);
+                    vma.Start = end;
+                    vma.VmPgoff = newVmPgoff;
+                    if (vma.File != null)
+                        vma.Offset += diff;
+                    vma.TrimSyntheticZeroRangeToBounds();
+                    replacements.Add(vma);
+                    (registerAfter ??= []).Add(vma);
+                    continue;
+                }
+
+                // Tail removal
+                if (addr > vma.Start && end >= vma.End)
+                {
+                    SyncVmArea(vma, engine, addr, vma.End);
+                    CollectHostPagesForVmaRange(vma, addr, vma.End, unmappedHostPages);
+                    QueueUnmappedObjectPages(vma, addr, vma.End, pendingObjectPageReleases ??= []);
+                    UnregisterVmAreaAttachments(vma);
+                    vma.End = addr;
+                    vma.TrimSyntheticZeroRangeToBounds();
+                    replacements.Add(vma);
+                    (registerAfter ??= []).Add(vma);
+                }
             }
 
-            // Head removal
-            if (addr <= vma.Start && end < vma.End)
-            {
-                SyncVmArea(vma, engine, vma.Start, end);
-                ReleaseUnmappedObjectPages(vma, vma.Start, end);
-                var diff = end - vma.Start;
-                vma.Start = end;
-                vma.VmPgoff = vma.GetPageIndex(end);
-                if (vma.File != null)
-                    vma.Offset += diff;
+            ReplaceVmaWindow(startIndex, endIndexExclusive - startIndex, replacements);
 
-                continue;
-            }
+            if (removedVmas != null)
+                foreach (var vma in removedVmas)
+                    TrackMappedInodeOnVmaRemoved(vma);
 
-            // Tail removal
-            if (addr > vma.Start && end >= vma.End)
-            {
-                SyncVmArea(vma, engine, addr, vma.End);
-                ReleaseUnmappedObjectPages(vma, addr, vma.End);
-                vma.End = addr;
-            }
+            if (addedVmas != null)
+                foreach (var vma in addedVmas)
+                    TrackMappedInodeOnVmaAdded(vma);
+
+            if (registerAfter != null)
+                foreach (var vma in registerAfter)
+                    RegisterVmAreaAttachments(vma);
+
+            if (releaseAfter != null)
+                foreach (var vma in releaseAfter)
+                {
+                    vma.VmMapping?.Release();
+                    vma.VmAnonVma?.Release();
+                    vma.FileMapping?.Release();
+                }
         }
 
-        TearDownNativeMappings(
-            engine,
-            addr,
-            length,
-            false,
-            true,
-            true);
+        var nativeMappingsTornDown = false;
+        try
+        {
+            TearDownNativeMappings(
+                engine,
+                addr,
+                length,
+                false,
+                true,
+                true,
+                preserveOwnerBinding: pendingObjectPageReleases != null);
+            nativeMappingsTornDown = true;
+        }
+        finally
+        {
+            ReleasePendingObjectPages(pendingObjectPageReleases, nativeMappingsTornDown);
+        }
+
+        ClearTbWpRange(addr, length);
+        foreach (var hostPagePtr in unmappedHostPages)
+            TbCoh.ApplyWx(MemoryContext, hostPagePtr);
     }
 
     public int Mprotect(uint addr, uint len, Protection prot, Engine engine, out bool resetCodeCacheRange)
+    {
+        return Mprotect(addr, len, prot, engine, out resetCodeCacheRange, null);
+    }
+
+    internal int Mprotect(uint addr, uint len, Protection prot, Engine engine, out bool resetCodeCacheRange,
+        TbCohWorkSet? tbCohWorkSet)
     {
         resetCodeCacheRange = false;
         if (len == 0) return 0;
@@ -840,121 +1622,156 @@ public class VMAManager
 
         if (cursor < end) return -(int)Errno.ENOMEM;
 
-        for (var i = 0; i < _vmas.Count; i++)
+        if (TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
         {
-            var vma = _vmas[i];
-            var overlapStart = Math.Max(vma.Start, addr);
-            var overlapEnd = Math.Min(vma.End, end);
-            if (overlapStart >= overlapEnd) continue;
+            var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
+            List<VmArea>? addedVmas = null;
 
-            var oldStart = vma.Start;
-            var oldEnd = vma.End;
-            var oldPerms = vma.Perms;
-            var oldOffset = vma.Offset;
-            resetCodeCacheRange |= ((oldPerms ^ prot) & Protection.Exec) != 0;
-
-            // Fully covered: just flip perms.
-            if (overlapStart == oldStart && overlapEnd == oldEnd)
+            for (var i = startIndex; i < endIndexExclusive; i++)
             {
-                vma.Perms = prot;
-                continue;
-            }
+                var vma = _vmas[i];
+                var overlapStart = Math.Max(vma.Start, addr);
+                var overlapEnd = Math.Min(vma.End, end);
+                if (overlapStart >= overlapEnd)
+                    continue;
 
-            // Prepare middle (the protected slice).
-            var midDiff = (long)overlapStart - oldStart;
-            var originalFileMapping = vma.FileMapping;
-            var mid = new VmArea
-            {
-                Start = overlapStart,
-                End = overlapEnd,
-                Perms = prot,
-                Flags = vma.Flags,
-                FileMapping = null,
-                Offset = vma.File != null ? oldOffset + midDiff : 0,
-                Name = vma.Name,
-                VmMapping = vma.VmMapping,
-                VmAnonVma = ShareVmAnonVmaForSplit(vma),
-                VmPgoff = vma.GetPageIndex(overlapStart)
-            };
-            vma.VmMapping?.AddRef();
+                var oldStart = vma.Start;
+                var oldEnd = vma.End;
+                var oldPerms = vma.Perms;
+                var oldOffset = vma.Offset;
+                resetCodeCacheRange |= ((oldPerms ^ prot) & Protection.Exec) != 0;
 
-            // Left tail stays in the existing VmArea.
-            var hasLeft = overlapStart > oldStart;
-            var hasRight = overlapEnd < oldEnd;
-            mid.FileMapping = hasLeft ? originalFileMapping?.AddRef() : originalFileMapping;
-
-            if (hasLeft)
-            {
-                vma.Start = oldStart;
-                vma.End = overlapStart;
-                vma.Perms = oldPerms;
-            }
-
-            // Right tail (if any) keeps old perms.
-            VmArea? right = null;
-            if (hasRight)
-            {
-                var rightDiff = (long)overlapEnd - oldStart;
-                right = new VmArea
+                // Fully covered: just flip perms.
+                if (overlapStart == oldStart && overlapEnd == oldEnd)
                 {
-                    Start = overlapEnd,
-                    End = oldEnd,
-                    Perms = oldPerms,
+                    UpdateTbCohRolesForVmaRange(vma, overlapStart, overlapEnd, oldPerms, prot, tbCohWorkSet);
+                    vma.Perms = prot;
+                    replacements.Add(vma);
+                    continue;
+                }
+
+                // Prepare middle (the protected slice).
+                var midDiff = (long)overlapStart - oldStart;
+                var originalFileMapping = vma.FileMapping;
+                var mid = new VmArea
+                {
+                    Start = overlapStart,
+                    End = overlapEnd,
+                    Perms = prot,
                     Flags = vma.Flags,
-                    FileMapping = originalFileMapping?.AddRef(),
-                    Offset = vma.File != null ? oldOffset + rightDiff : 0,
+                    FileMapping = null,
+                    Offset = vma.File != null ? oldOffset + midDiff : 0,
+                    DontFork = vma.DontFork,
                     Name = vma.Name,
                     VmMapping = vma.VmMapping,
                     VmAnonVma = ShareVmAnonVmaForSplit(vma),
-                    VmPgoff = vma.GetPageIndex(overlapEnd)
+                    VmPgoff = vma.GetPageIndex(overlapStart),
+                    SyntheticZeroStart = vma.SyntheticZeroStart,
+                    SyntheticZeroEnd = vma.SyntheticZeroEnd
                 };
                 vma.VmMapping?.AddRef();
-            }
+                mid.TrimSyntheticZeroRangeToBounds();
 
-            if (!hasLeft)
-            {
-                // Reuse current slot for middle when there is no left tail.
-                // Move VmAnonVma ownership to reused VmArea slot; otherwise mid.VmAnonVma is leaked.
-                var oldPrivate = vma.VmAnonVma;
-                vma.Start = mid.Start;
-                vma.End = mid.End;
-                vma.Perms = mid.Perms;
-                vma.FileMapping = mid.FileMapping;
-                vma.Offset = mid.Offset;
-                vma.Name = mid.Name;
-                vma.VmPgoff = mid.VmPgoff;
-                vma.VmMapping = mid.VmMapping;
-                vma.VmAnonVma = mid.VmAnonVma;
-                mid.VmAnonVma = null;
-                mid.FileMapping = null;
-                // Drop the temporary extra ref held by mid.
-                mid.VmMapping?.Release();
-                oldPrivate?.Release();
+                // Left tail stays in the existing VmArea.
+                var hasLeft = overlapStart > oldStart;
+                var hasRight = overlapEnd < oldEnd;
+                mid.FileMapping = hasLeft ? originalFileMapping?.AddRef() : originalFileMapping;
 
-                if (right != null)
+                if (hasLeft)
                 {
-                    _vmas.Insert(i + 1, right);
-                    TrackMappedInodeOnVmaAdded(right);
-                    i++;
-                }
-            }
-            else
-            {
-                // Keep left in current slot; insert middle and optional right.
-                _vmas.Insert(i + 1, mid);
-                TrackMappedInodeOnVmaAdded(mid);
-                if (right != null)
-                {
-                    _vmas.Insert(i + 2, right);
-                    TrackMappedInodeOnVmaAdded(right);
+                    vma.Start = oldStart;
+                    vma.End = overlapStart;
+                    vma.Perms = oldPerms;
+                    vma.TrimSyntheticZeroRangeToBounds();
                 }
 
-                i += right != null ? 2 : 1;
+                // Right tail (if any) keeps old perms.
+                VmArea? right = null;
+                if (hasRight)
+                {
+                    var rightDiff = (long)overlapEnd - oldStart;
+                    right = new VmArea
+                    {
+                        Start = overlapEnd,
+                        End = oldEnd,
+                        Perms = oldPerms,
+                        Flags = vma.Flags,
+                        FileMapping = originalFileMapping?.AddRef(),
+                        Offset = vma.File != null ? oldOffset + rightDiff : 0,
+                        DontFork = vma.DontFork,
+                        Name = vma.Name,
+                        VmMapping = vma.VmMapping,
+                        VmAnonVma = ShareVmAnonVmaForSplit(vma),
+                        VmPgoff = vma.GetPageIndex(overlapEnd),
+                        SyntheticZeroStart = vma.SyntheticZeroStart,
+                        SyntheticZeroEnd = vma.SyntheticZeroEnd
+                    };
+                    vma.VmMapping?.AddRef();
+                    right.TrimSyntheticZeroRangeToBounds();
+                }
+
+                if (!hasLeft)
+                {
+                    // Reuse current slot for middle when there is no left tail.
+                    // Move VmAnonVma ownership to reused VmArea slot; otherwise mid.VmAnonVma is leaked.
+                    var oldPrivate = vma.VmAnonVma;
+                    vma.Start = mid.Start;
+                    vma.End = mid.End;
+                    vma.Perms = mid.Perms;
+                    vma.FileMapping = mid.FileMapping;
+                    vma.Offset = mid.Offset;
+                    vma.DontFork = mid.DontFork;
+                    vma.Name = mid.Name;
+                    vma.VmPgoff = mid.VmPgoff;
+                    vma.VmMapping = mid.VmMapping;
+                    vma.VmAnonVma = mid.VmAnonVma;
+                    vma.SyntheticZeroStart = mid.SyntheticZeroStart;
+                    vma.SyntheticZeroEnd = mid.SyntheticZeroEnd;
+                    mid.VmAnonVma = null;
+                    mid.FileMapping = null;
+                    // Drop the temporary extra ref held by mid.
+                    mid.VmMapping?.Release();
+                    oldPrivate?.Release();
+
+                    replacements.Add(vma);
+                    if (right != null)
+                    {
+                        replacements.Add(right);
+                        (addedVmas ??= []).Add(right);
+                    }
+                }
+                else
+                {
+                    // Keep left in current slot; insert middle and optional right.
+                    replacements.Add(vma);
+                    replacements.Add(mid);
+                    (addedVmas ??= []).Add(mid);
+                    if (right != null)
+                    {
+                        replacements.Add(right);
+                        addedVmas.Add(right);
+                    }
+                }
+
+                if (hasLeft)
+                    RebindRmapRefsForVmaRange(vma, mid, overlapStart, overlapEnd, oldPerms, prot, tbCohWorkSet);
+                else
+                    UpdateTbCohRolesForVmaRange(vma, overlapStart, overlapEnd, oldPerms, prot, tbCohWorkSet);
+
+                if (right != null)
+                    RebindRmapRefsForVmaRange(vma, right, overlapEnd, oldEnd, oldPerms, oldPerms, tbCohWorkSet);
+
+                ResetVmAreaAttachmentsForSplit(vma, hasLeft ? mid : right, hasLeft ? right : null);
             }
+
+            ReplaceVmaWindow(startIndex, endIndexExclusive - startIndex, replacements);
+
+            if (addedVmas != null)
+                foreach (var vma in addedVmas)
+                    TrackMappedInodeOnVmaAdded(vma);
         }
 
         if (prot == Protection.None)
-        {
             TearDownNativeMappings(
                 engine,
                 addr,
@@ -963,11 +1780,8 @@ public class VMAManager
                 resetCodeCacheRange,
                 true,
                 true);
-        }
         else
-        {
             ReprotectNativeMappings(engine, addr, len, prot, resetCodeCacheRange);
-        }
 
         return 0;
     }
@@ -985,6 +1799,7 @@ public class VMAManager
                 false,
                 true,
                 true);
+            UnregisterVmAreaAttachments(vma);
             vma.VmMapping?.Release();
             vma.VmAnonVma?.Release();
             vma.FileMapping?.Release();
@@ -1061,7 +1876,7 @@ public class VMAManager
     {
         if (maxPages <= 0) return 0;
 
-        var pages = ExternalPages.SnapshotMappedPages();
+        var pages = PageMapping.SnapshotMappedPages();
         if (pages.Count == 0) return 0;
 
         var sorted = pages.ToArray();
@@ -1071,7 +1886,7 @@ public class VMAManager
         foreach (var pageAddr in sorted)
         {
             if (dropped >= maxPages) break;
-            if (!ExternalPages.TryGet(pageAddr, out _)) continue;
+            if (!PageMapping.TryGet(pageAddr, out _)) continue;
 
             var vma = FindVmArea(pageAddr);
             if (vma == null) continue;
@@ -1081,8 +1896,10 @@ public class VMAManager
             if (vma.VmAnonVma != null && vma.VmAnonVma.PeekPage(pageIndex) != IntPtr.Zero) continue;
             if (IsAnonymousPrivateZeroSource(vma))
             {
-                if (!ExternalPages.TryGetBinding(pageAddr, out var binding) ||
-                    binding?.OwnerKind != MappedPageOwnerKind.ZeroPage)
+                if (!PageMapping.TryGetBinding(pageAddr, out var binding) ||
+                    binding == null ||
+                    binding.Value.OwnerKind != MappedPageOwnerKind.AddressSpace ||
+                    !ReferenceEquals(binding.Value.Mapping, vma.VmMapping))
                     continue;
             }
             else
@@ -1108,7 +1925,7 @@ public class VMAManager
     private bool TryRelieveFaultMemoryPressure(Engine engine, uint faultAddr, string source)
     {
         const int TargetPages = 1024; // 4 MiB
-        var result = MemoryPressureCoordinator.TryRelieveFault(
+        var result = MemoryContext.MemoryPressure.TryRelieveFault(
             this,
             engine,
             (long)LinuxConstants.PageSize * TargetPages,
@@ -1131,12 +1948,7 @@ public class VMAManager
 
     private static bool IsAnonymousPrivateZeroSource(VmArea vma)
     {
-        return !vma.IsFileBacked && vma.VmMapping == null;
-    }
-
-    private static bool HasReclaimableMapping(VmArea vma)
-    {
-        return vma.VmMapping is { IsRecoverableWithoutSwap: true };
+        return !vma.IsFileBacked && vma.VmMapping is { IsZeroBacking: true };
     }
 
     private static bool TryGetVmMapping(VmArea vma, out AddressSpace mapping)
@@ -1167,7 +1979,7 @@ public class VMAManager
             for (var page = captureStart; page < captureEnd; page += LinuxConstants.PageSize)
             {
                 if (!engine.IsDirty(page)) continue;
-                if (!ExternalPages.TryGet(page, out var mappedPtr)) continue;
+                if (!PageMapping.TryGet(page, out var mappedPtr)) continue;
                 var pageIndex = vma.GetPageIndex(page);
                 var privatePtr = vma.VmAnonVma!.PeekPage(pageIndex);
                 if (privatePtr == IntPtr.Zero || privatePtr != mappedPtr) continue;
@@ -1181,19 +1993,20 @@ public class VMAManager
         uint pageStart,
         IntPtr sourcePage,
         string pressureSource,
-        out IntPtr privatePage)
+        out BackingPageHandle privatePage)
     {
-        privatePage = IntPtr.Zero;
-        if (!ExternalPageManager.TryAllocateExternalPageStrict(out privatePage, AllocationClass.Cow,
+        privatePage = default;
+        if (!MemoryContext.BackingPagePool.TryAllocAnonPageMayFail(out privatePage, AllocationClass.Cow,
                 AllocationSource.CowFirstPrivate))
             if (!TryRelieveFaultMemoryPressure(engine, pageStart, pressureSource) ||
-                !ExternalPageManager.TryAllocateExternalPageStrict(out privatePage, AllocationClass.Cow,
+                !MemoryContext.BackingPagePool.TryAllocAnonPageMayFail(out privatePage, AllocationClass.Cow,
                     AllocationSource.CowFirstPrivate))
                 return false;
 
+        var privatePagePtr = privatePage.Pointer;
         unsafe
         {
-            Buffer.MemoryCopy((void*)sourcePage, (void*)privatePage,
+            Buffer.MemoryCopy((void*)sourcePage, (void*)privatePagePtr,
                 LinuxConstants.PageSize, LinuxConstants.PageSize);
         }
 
@@ -1212,6 +2025,29 @@ public class VMAManager
                (vma.Perms & Protection.Write) != 0;
     }
 
+    private static void ApplySyntheticZeroFill(VmArea vma, uint pageStart, IntPtr pagePtr)
+    {
+        if (!vma.TryGetSyntheticZeroPageSlice(pageStart, out var zeroOffset, out var zeroLength))
+            return;
+
+        unsafe
+        {
+            new Span<byte>((byte*)pagePtr + zeroOffset, zeroLength).Clear();
+        }
+    }
+
+    private AnonVma EnsurePrivateObject(VmArea vma)
+    {
+        var privateObject = vma.VmAnonVma;
+        if (privateObject != null)
+            return privateObject;
+
+        privateObject = new AnonVma(MemoryContext);
+        vma.VmAnonVma = privateObject;
+        RegisterVmAreaAnonAttachment(vma);
+        return privateObject;
+    }
+
     private static bool TryPopulateAnonymousAddressSpacePage(IntPtr ptr)
     {
         unsafe
@@ -1220,23 +2056,6 @@ public class VMAManager
         }
 
         return true;
-    }
-
-    private static bool TryPopulateFileBackedAddressSpacePage(
-        VmArea vma,
-        uint pageIndex,
-        long absoluteFileOffset,
-        long vmaRelativeOffset,
-        IntPtr ptr)
-    {
-        unsafe
-        {
-            Span<byte> buf = new((void*)ptr, LinuxConstants.PageSize);
-            var req = new PageIoRequest(pageIndex, absoluteFileOffset, GetPageReadLength(vma, vmaRelativeOffset));
-            var file = vma.File!;
-            var rc = file.OpenedInode!.ReadPage(file, req, buf);
-            return rc >= 0;
-        }
     }
 
     private FaultResult ResolveAnonymousSharedAddressSpacePage(
@@ -1275,15 +2094,23 @@ public class VMAManager
         if (vmaRelativeOffset >= vma.GetFileBackingLength())
             return FaultResult.BusError;
 
-        if (TryResolveMappedFilePage(vma, pageIndex, absoluteFileOffset, preferWritableMappedPage, out pagePtr))
-            return pagePtr != IntPtr.Zero ? FaultResult.Handled : FaultResult.Segv;
+        if (preferWritableMappedPage && vma.File?.OpenedInode is OverlayInode overlayInode)
+        {
+            var copyRc = overlayInode.CopyUp(null);
+            if (copyRc < 0)
+                return FaultResult.Segv;
+        }
+
+        var inode = ResolveCurrentFileMappingBacking(vma.File);
+        if (inode == null)
+            return FaultResult.Segv;
 
         if (!TryGetVmMapping(vma, out var mapping))
             return FaultResult.Segv;
 
-        pagePtr = mapping.GetOrCreatePage(pageIndex,
-            ptr => TryPopulateFileBackedAddressSpacePage(vma, pageIndex, absoluteFileOffset, vmaRelativeOffset, ptr),
-            out _, false, AllocationClass.PageCache);
+        var readLen = (int)Math.Min(LinuxConstants.PageSize, vma.GetFileBackingLength() - vmaRelativeOffset);
+        pagePtr = inode.AcquireMappingPage(vma.File, pageIndex, absoluteFileOffset,
+            preferWritableMappedPage ? PageCacheAccessMode.Write : PageCacheAccessMode.Read, readLen);
         return pagePtr != IntPtr.Zero ? FaultResult.Handled : FaultResult.Segv;
     }
 
@@ -1299,7 +2126,13 @@ public class VMAManager
         pagePtr = IntPtr.Zero;
         if (IsAnonymousPrivateZeroSource(vma))
         {
-            pagePtr = ZeroPageProvider.GetPointer();
+            var mapping = RequireVmMapping(vma);
+            if (!ReferenceEquals(engine.MemoryContext, MemoryContext))
+                throw new InvalidOperationException("Engine memory context does not match VMAManager memory context.");
+            if (!MemoryContext.IsZeroAddressSpace(mapping))
+                return FaultResult.Segv;
+
+            pagePtr = MemoryContext.AcquireZeroMappingPage(pageIndex);
             return pagePtr != IntPtr.Zero ? FaultResult.Handled : FaultResult.Oom;
         }
 
@@ -1310,11 +2143,6 @@ public class VMAManager
         return ResolveAnonymousSharedAddressSpacePage(vma, pageIndex, vmaRelativeOffset, engine, out pagePtr);
     }
 
-    private FaultResult EnsureExternalMapping(uint pageStart, IntPtr pagePtr, byte perms, Engine engine)
-    {
-        return EnsureExternalMapping(pageStart, MappedPageBinding.FromRaw(pagePtr), perms, engine);
-    }
-
     private FaultResult MapResolvedBackingPage(
         VmArea vma,
         uint pageStart,
@@ -1323,7 +2151,11 @@ public class VMAManager
         byte perms,
         Engine engine)
     {
-        return EnsureExternalMapping(pageStart, CreateResolvedPageBinding(vma, pageIndex, pagePtr), perms, engine);
+        var binding = CreateResolvedPageBinding(vma, pageIndex, pagePtr);
+        var result = EnsureExternalMapping(pageStart, binding, perms, engine);
+        if (result == FaultResult.Handled && (vma.Perms & Protection.Exec) != 0)
+            TbCoh.ApplyWx(MemoryContext, binding.Ptr);
+        return result;
     }
 
     private FaultResult ResolveAndMapSharedBackingPage(
@@ -1348,23 +2180,25 @@ public class VMAManager
         AnonVma anonVma,
         uint pageStart,
         uint pageIndex,
-        IntPtr pagePtr,
+        ref BackingPageHandle backingHandle,
         byte perms,
         Engine engine,
         bool markDirty)
     {
-        anonVma.SetPage(pageIndex, pagePtr);
+        anonVma.SetPage(pageIndex, ref backingHandle);
         if (markDirty)
             anonVma.MarkDirty(pageIndex);
+        UnmarkTbWp(pageStart);
+        var pageRecord = anonVma.PeekVmPage(pageIndex) ?? throw new InvalidOperationException("Page must exist after SetPage.");
         return EnsureExternalMapping(pageStart,
-            MappedPageBinding.FromAnonVmaPage(anonVma, pageIndex, anonVma.PeekVmPage(pageIndex)!),
+            MappedPageBinding.FromAnonVmaPage(anonVma, pageIndex, pageRecord),
             perms, engine);
     }
 
     private FaultResult EnsureExternalMapping(uint pageStart, MappedPageBinding binding, byte perms, Engine engine)
     {
         var pagePtr = binding.Ptr;
-        var hasCurrent = ExternalPages.TryGet(pageStart, out var mappedPtr);
+        var hasCurrent = PageMapping.TryGet(pageStart, out var mappedPtr);
         if (hasCurrent && mappedPtr == pagePtr)
         {
             engine.MemMap(pageStart, LinuxConstants.PageSize, perms);
@@ -1372,13 +2206,13 @@ public class VMAManager
         }
 
         if (hasCurrent)
-            ExternalPages.Release(pageStart);
+            PageMapping.Release(pageStart);
 
-        if (!ExternalPages.AddBinding(pageStart, binding, out var addedRef))
+        if (!PageMapping.AddBinding(pageStart, binding, out var addedRef))
             return FaultResult.Segv;
-        if (!engine.MapExternalPage(pageStart, pagePtr, perms))
+        if (!engine.MapManagedPage(pageStart, pagePtr, perms))
         {
-            if (addedRef) ExternalPages.Release(pageStart);
+            if (addedRef) PageMapping.Release(pageStart);
             return FaultResult.Segv;
         }
 
@@ -1393,30 +2227,33 @@ public class VMAManager
         byte perms,
         Engine engine)
     {
-        var nonOwnerRefs = ExternalPageManager.GetRefCount(existingPrivate) - 1;
-        if (nonOwnerRefs <= 0)
+        var ownerResidentCount = MemoryContext.HostPages.GetRequired(existingPrivate).OwnerResidentCount;
+        if (ownerResidentCount <= 1)
         {
             privateObject.MarkDirty(pageIndex);
+            var pageRecord = privateObject.PeekVmPage(pageIndex) ?? throw new InvalidOperationException("Page must exist.");
+            TbCoh.OnWriteFault(this, pageStart, pageRecord.Ptr);
             return EnsureExternalMapping(pageStart,
-                MappedPageBinding.FromAnonVmaPage(privateObject, pageIndex, privateObject.PeekVmPage(pageIndex)!),
+                MappedPageBinding.FromAnonVmaPage(privateObject, pageIndex, pageRecord),
                 perms, engine);
         }
 
-        if (!ExternalPageManager.TryAllocateExternalPageStrict(out var replacementPage, AllocationClass.Cow,
+        if (!MemoryContext.BackingPagePool.TryAllocAnonPageMayFail(out var replacementPage, AllocationClass.Cow,
                 AllocationSource.CowReplacePrivate))
             if (!TryRelieveFaultMemoryPressure(engine, pageStart, "CowReplacePrivate") ||
-                !ExternalPageManager.TryAllocateExternalPageStrict(out replacementPage, AllocationClass.Cow,
+                !MemoryContext.BackingPagePool.TryAllocAnonPageMayFail(out replacementPage, AllocationClass.Cow,
                     AllocationSource.CowReplacePrivate))
                 return FaultResult.Oom;
 
         Interlocked.Increment(ref _cowAllocReplaceCount);
+        var replacementPagePtr = replacementPage.Pointer;
         unsafe
         {
-            Buffer.MemoryCopy((void*)existingPrivate, (void*)replacementPage,
+            Buffer.MemoryCopy((void*)existingPrivate, (void*)replacementPagePtr,
                 LinuxConstants.PageSize, LinuxConstants.PageSize);
         }
 
-        return InstallPrivatePageAndMap(privateObject, pageStart, pageIndex, replacementPage, perms, engine,
+        return InstallPrivatePageAndMap(privateObject, pageStart, pageIndex, ref replacementPage, perms, engine,
             true);
     }
 
@@ -1437,6 +2274,25 @@ public class VMAManager
         var vmaRelativeOffset = vma.GetRelativeOffsetForPageIndex(pageIndex);
         var absoluteFileOffset = vma.GetAbsoluteFileOffsetForPageIndex(pageIndex);
         var tempPerms = vma.Perms | Protection.Write;
+        if (isWrite)
+        {
+            var writeSourceResult = ResolveSharedBackingPage(vma, pageIndex, vmaRelativeOffset, absoluteFileOffset,
+                WantsWritableMappedFilePage(vma), engine, out var writePagePtr);
+            if (writeSourceResult != FaultResult.Handled)
+                return writeSourceResult;
+
+            TbCoh.OnWriteFault(this, pageStart, CreateResolvedPageBinding(vma, pageIndex, writePagePtr).Ptr);
+            var writeMapResult = MapResolvedBackingPage(vma, pageStart, pageIndex, writePagePtr, (byte)tempPerms,
+                engine);
+            if (writeMapResult != FaultResult.Handled)
+                return writeMapResult;
+
+            if (tempPerms != vma.Perms)
+                engine.MemMap(pageStart, LinuxConstants.PageSize, (byte)vma.Perms);
+
+            return FaultResult.Handled;
+        }
+
         var mappingResult = ResolveAndMapSharedBackingPage(vma, pageStart, pageIndex, vmaRelativeOffset,
             absoluteFileOffset, WantsWritableMappedFilePage(vma), (byte)tempPerms, engine);
         if (mappingResult != FaultResult.Handled)
@@ -1458,10 +2314,35 @@ public class VMAManager
         var existingPrivate = privateObject?.GetPage(pageIndex) ?? IntPtr.Zero;
         if (!isWrite)
         {
-            if (existingPrivate != IntPtr.Zero)
-                return EnsureExternalMapping(pageStart,
-                    MappedPageBinding.FromAnonVmaPage(privateObject!, pageIndex, privateObject!.PeekVmPage(pageIndex)!),
-                    readPerms, engine);
+            if (existingPrivate != IntPtr.Zero && privateObject?.PeekVmPage(pageIndex) is { } privatePage)
+            {
+                var binding = MappedPageBinding.FromAnonVmaPage(privateObject, pageIndex, privatePage);
+                var result = EnsureExternalMapping(pageStart, binding, readPerms, engine);
+                if (result == FaultResult.Handled && (vma.Perms & Protection.Exec) != 0)
+                    TbCoh.ApplyWx(MemoryContext, binding.Ptr);
+                return result;
+            }
+
+            if (vma.TryGetSyntheticZeroPageSlice(pageStart, out _, out _))
+            {
+                var syntheticSourceResult = ResolveSharedBackingPage(vma, pageIndex, vmaRelativeOffset,
+                    absoluteFileOffset, false, engine, out var syntheticSourcePage);
+                if (syntheticSourceResult != FaultResult.Handled)
+                    return syntheticSourceResult;
+
+                if (!TryAllocatePrivateCopyFromSource(engine, pageStart, syntheticSourcePage,
+                        "ElfSyntheticZeroPrivateRead", out var syntheticPrivatePageHandle))
+                    return FaultResult.Oom;
+
+                ApplySyntheticZeroFill(vma, pageStart, syntheticPrivatePageHandle.Pointer);
+                privateObject = EnsurePrivateObject(vma);
+                var installResult = InstallPrivatePageAndMap(privateObject, pageStart, pageIndex,
+                    ref syntheticPrivatePageHandle, readPerms, engine, false);
+                if (installResult == FaultResult.Handled && (vma.Perms & Protection.Exec) != 0 &&
+                    privateObject.PeekVmPage(pageIndex) is { } syntheticPrivatePage)
+                    TbCoh.ApplyWx(MemoryContext, syntheticPrivatePage.Ptr);
+                return installResult;
+            }
 
             return ResolveAndMapSharedBackingPage(vma, pageStart, pageIndex, vmaRelativeOffset, absoluteFileOffset,
                 false, readPerms, engine);
@@ -1476,17 +2357,16 @@ public class VMAManager
         if (sharedSourceResult != FaultResult.Handled)
             return sharedSourceResult;
 
-        if (!TryAllocatePrivateCopyFromSource(engine, pageStart, sourcePage, "CowFirstPrivate", out sourcePage))
+        if (!TryAllocatePrivateCopyFromSource(engine, pageStart, sourcePage, "CowFirstPrivate",
+                out var privatePageHandle))
             return FaultResult.Oom;
 
         Interlocked.Increment(ref _cowAllocFirstCount);
-        if (privateObject == null)
-        {
-            privateObject = Backings.CreatePrivateOverlay();
-            vma.VmAnonVma = privateObject;
-        }
+        ApplySyntheticZeroFill(vma, pageStart, privatePageHandle.Pointer);
+        privateObject = EnsurePrivateObject(vma);
 
-        return InstallPrivatePageAndMap(privateObject, pageStart, pageIndex, sourcePage, (byte)vma.Perms, engine,
+        return InstallPrivatePageAndMap(privateObject, pageStart, pageIndex, ref privatePageHandle, (byte)vma.Perms,
+            engine,
             true);
     }
 
@@ -1505,11 +2385,11 @@ public class VMAManager
         var pageStart = addr & LinuxConstants.PageMask;
         var pageIndex = GetVmaPageIndex(vma, pageStart);
 
+        var result = IsPrivateVma(vma)
+            ? ResolvePrivateFault(vma, pageStart, pageIndex, isWrite, engine)
+            : ResolveSharedMappingFault(vma, addr, pageStart, pageIndex, isWrite, engine);
 
-        if (IsPrivateVma(vma))
-            return ResolvePrivateFault(vma, pageStart, pageIndex, isWrite, engine);
-
-        return ResolveSharedMappingFault(vma, addr, pageStart, pageIndex, isWrite, engine);
+        return result;
     }
 
     public bool HandleFault(uint addr, bool isWrite, Engine engine)
@@ -1517,24 +2397,30 @@ public class VMAManager
         return HandleFaultDetailed(addr, isWrite, engine) == FaultResult.Handled;
     }
 
-    internal void MigrateOverlayMappings(OverlayInode overlayInode, Inode newBackingInode, IReadOnlyList<Engine> engines)
+    internal void MigrateOverlayMappings(OverlayInode overlayInode, Inode newBackingInode,
+        IReadOnlyList<Engine> engines)
     {
         var invalidatedRanges = new List<NativeRange>();
+        var replacementInode = newBackingInode as MappingBackedInode;
+        if (replacementInode == null)
+            return;
 
         foreach (var vma in _vmas)
         {
             if (!ReferenceEquals(vma.File?.OpenedInode, overlayInode))
                 continue;
 
-            var replacementMapping = Backings.GetOrCreateMapping(newBackingInode);
+            var replacementMapping = replacementInode.AcquireMappingRef();
             if (ReferenceEquals(vma.VmMapping, replacementMapping))
             {
                 replacementMapping.Release();
                 continue;
             }
 
+            vma.VmMapping?.RemoveRmapAttachments(vma);
             vma.VmMapping?.Release();
             vma.VmMapping = replacementMapping;
+            RegisterVmAreaMappingAttachment(vma);
             invalidatedRanges.Add(new NativeRange(vma.Start, vma.Length));
         }
 
@@ -1553,42 +2439,6 @@ public class VMAManager
         foreach (var range in invalidatedRanges)
             TearDownNativeMappings(primary, range.Start, range.Length, false, true, true);
         primary.AddressSpaceMapSequenceSeen = sequence;
-    }
-
-    private static bool TryResolveMappedFilePage(VmArea vma, uint pageIndex, long absoluteFileOffset, bool writable,
-        out IntPtr pagePtr)
-    {
-        pagePtr = IntPtr.Zero;
-        var inode = vma.File?.OpenedInode;
-        if (inode == null) return false;
-        if (!inode.TryAcquireMappedPageHandle(vma.File, pageIndex, absoluteFileOffset, writable, out var pageHandle))
-            return false;
-        if (pageHandle == null) return false;
-
-        var mappedPtr = pageHandle.Pointer;
-        if (mappedPtr == IntPtr.Zero)
-        {
-            pageHandle.Dispose();
-            return false;
-        }
-
-        if (!TryGetVmMapping(vma, out var mapping))
-            return false;
-        var existing = mapping.PeekPage(pageIndex);
-        if (existing != IntPtr.Zero)
-        {
-            pageHandle.Dispose();
-            pagePtr = existing;
-            return true;
-        }
-
-        ExternalPageManager.AddRefPtr(mappedPtr, pageHandle);
-        var finalPtr = mapping.SetPageIfAbsent(pageIndex, mappedPtr, out var inserted);
-        if (!inserted)
-            ExternalPageManager.ReleasePtr(mappedPtr);
-
-        pagePtr = finalPtr;
-        return pagePtr != IntPtr.Zero;
     }
 
     internal bool PrefaultRange(uint addr, uint len, Engine engine, bool writeIntent)
@@ -1612,7 +2462,7 @@ public class VMAManager
         return (vma.Flags & MapFlags.Shared) != 0 && vma.File?.OpenedInode != null;
     }
 
-    private static bool TryGetSharedFileVmAreaState(VmArea vma, out LinuxFile file, out Inode inode,
+    private static bool TryGetSharedFileVmAreaState(VmArea vma, out LinuxFile file, out MappingBackedInode inode,
         out AddressSpace mapping)
     {
         file = null!;
@@ -1622,7 +2472,11 @@ public class VMAManager
             return false;
 
         file = vma.File!;
-        inode = file.OpenedInode!;
+        var mappedInode = file.OpenedInode as MappingBackedInode;
+        if (mappedInode == null)
+            return false;
+        inode = mappedInode;
+
         return TryGetVmMapping(vma, out mapping);
     }
 
@@ -1675,11 +2529,6 @@ public class VMAManager
     public static void SyncVmArea(VmArea vma, IReadOnlyList<Engine> engines)
     {
         SyncVmArea(vma, engines, vma.Start, vma.End);
-    }
-
-    public void SyncMappedFile(LinuxFile file, Engine engine)
-    {
-        SyncMappedFile(file, [engine]);
     }
 
     public void SyncMappedFile(LinuxFile file, IReadOnlyList<Engine> engines)
@@ -1754,58 +2603,9 @@ public class VMAManager
                 mapping.MarkDirty(pageIndex);
                 inode.SetPageDirty(pageIndex);
             }
-
-            SyncSharedFilePage(vma, inode, mapping, page, pageIndex);
         }
 
-        inode.WritePages(vma.File, new WritePagesRequest(startPageIndex, endPageIndex, true));
-    }
-
-    private static void SyncSharedFilePage(VmArea vma, Inode inode, AddressSpace mapping, uint pageAddr, uint pageIndex)
-    {
-        if (!mapping.IsDirty(pageIndex)) return;
-        var pagePtr = mapping.PeekPage(pageIndex);
-        if (pagePtr == IntPtr.Zero) return;
-
-        long vmaRelativeOffset = pageAddr - vma.Start;
-        var absoluteFileOffset = vma.Offset + vmaRelativeOffset;
-
-        var writeLen = LinuxConstants.PageSize;
-        var fileBackingLength = vma.GetFileBackingLength();
-        if (fileBackingLength > 0)
-        {
-            var remainingBackingBytes = vma.GetRemainingBackingBytes(vmaRelativeOffset);
-            if (remainingBackingBytes <= 0)
-                writeLen = 0;
-            else if (remainingBackingBytes < LinuxConstants.PageSize)
-                writeLen = (int)remainingBackingBytes;
-        }
-
-        if (writeLen <= 0) return;
-
-        unsafe
-        {
-            ReadOnlySpan<byte> pageData = new((void*)pagePtr, LinuxConstants.PageSize);
-            GlobalAddressSpaceCacheManager.BeginAddressSpaceWriteback();
-            try
-            {
-                if (inode.TryFlushMappedPage(vma.File, pageIndex))
-                {
-                    mapping.ClearDirty(pageIndex);
-                }
-                else
-                {
-                    var rc = inode.WritePage(vma.File, new PageIoRequest(pageIndex, absoluteFileOffset, writeLen),
-                        pageData, true);
-                    if (rc == 0)
-                        mapping.ClearDirty(pageIndex);
-                }
-            }
-            finally
-            {
-                GlobalAddressSpaceCacheManager.EndAddressSpaceWriteback();
-            }
-        }
+        _ = inode.SyncCachedPages(vma.File, mapping, new WritePagesRequest(startPageIndex, endPageIndex, true));
     }
 
     public void LogVmAreas()

@@ -120,7 +120,8 @@ public sealed class ImageArchiveService
                     "386",
                     "linux",
                     new OciRootFs("layers", diffIds),
-                    diffIds.Select(_ => new OciHistory("fiberpod save")).ToList());
+                    diffIds.Select(_ => new OciHistory("fiberpod save")).ToList(),
+                    new OciImageRuntimeConfig(storedImage.ConfigUser));
                 var configBytes = JsonSerializer.SerializeToUtf8Bytes(config, PodishJsonContext.Default.OciImageConfig);
                 var configHex = Sha256Hex(configBytes);
                 var configDigest = "sha256:" + configHex;
@@ -193,6 +194,7 @@ public sealed class ImageArchiveService
             var manifest =
                 JsonSerializer.Deserialize(File.ReadAllText(manifestBlobPath), PodishJsonContext.Default.OciManifest)
                 ?? throw new InvalidOperationException($"invalid manifest blob {manifestDesc.Digest}");
+            var configUser = ReadConfigUserFromBlob(extractedRoot, manifest.Config);
 
             var safeName = ToSafeImageName(refName);
             var storeDir = Path.Combine(_ociImagesDir, safeName);
@@ -252,13 +254,31 @@ public sealed class ImageArchiveService
                 tag,
                 manifestDesc.Digest,
                 OciStorePath.RelativeStoreDirectory,
-                layers);
+                layers,
+                configUser);
             File.WriteAllText(Path.Combine(storeDir, "image.json"),
                 JsonSerializer.Serialize(stored, PodishJsonContext.Default.OciStoredImage));
             loaded.Add(refName);
         }
 
         return loaded;
+    }
+
+    private static string? ReadConfigUserFromBlob(string extractedRoot, OciDescriptor configDescriptor)
+    {
+        var configPath = OciBlobPath(extractedRoot, configDescriptor.Digest);
+        if (!File.Exists(configPath))
+            return null;
+
+        try
+        {
+            var config = JsonSerializer.Deserialize(File.ReadAllText(configPath), PodishJsonContext.Default.OciImageConfig);
+            return string.IsNullOrWhiteSpace(config?.Config?.User) ? null : config.Config.User;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public string Import(string sourceTar, string imageReference)
@@ -310,7 +330,8 @@ public sealed class ImageArchiveService
                         layerSize,
                         OciStorePath.ToStoredPath(storeDir, blobPath),
                         OciStorePath.ToStoredPath(storeDir, indexPath))
-                });
+                },
+                null);
 
             File.WriteAllText(Path.Combine(storeDir, "image.json"),
                 JsonSerializer.Serialize(image, PodishJsonContext.Default.OciStoredImage));
@@ -388,6 +409,25 @@ public sealed class ImageArchiveService
         var containerDir = Path.Combine(_fiberpodDir, "containers", containerId);
         var upperStore = Path.Combine(containerDir, "silk-upper");
         ExportInternal(containerId, imageRef, upperStore, output);
+    }
+
+    public void ExportImageRootToStream(string imageReferenceOrPath, Stream output)
+    {
+        if (string.IsNullOrWhiteSpace(imageReferenceOrPath))
+            throw new InvalidOperationException("image reference is required");
+        if (output == null || !output.CanWrite)
+            throw new InvalidOperationException("output stream is not writable");
+
+        var (rootDentry, exportMount, disposer) = OpenExportView(imageReferenceOrPath, upperStore: string.Empty);
+        try
+        {
+            using var writer = new TarWriter(output, TarEntryFormat.Pax, true);
+            WriteDentryTreeToTar(writer, rootDentry, exportMount, "");
+        }
+        finally
+        {
+            disposer.Dispose();
+        }
     }
 
     private void ExportInternal(string containerId, string imageRef, string upperStore, Stream output)
@@ -492,16 +532,20 @@ public sealed class ImageArchiveService
         {
             if (inode.Type == InodeType.Directory)
             {
-                writer.WriteEntry(new PaxTarEntry(TarEntryType.Directory, relPath + "/"));
+                var dir = new PaxTarEntry(TarEntryType.Directory, relPath + "/");
+                ApplyTarMetadata(dir, inode);
+                writer.WriteEntry(dir);
             }
             else if (inode.Type == InodeType.Symlink)
             {
-                if (inode.Readlink(out var linkTarget) < 0 || string.IsNullOrEmpty(linkTarget))
+                if (inode.Readlink(out byte[]? linkTargetBytes) < 0 || linkTargetBytes is not { Length: > 0 })
                     return;
+                var linkTarget = FsEncoding.DecodeUtf8Strict(linkTargetBytes);
                 var link = new PaxTarEntry(TarEntryType.SymbolicLink, relPath)
                 {
                     LinkName = linkTarget
                 };
+                ApplyTarMetadata(link, inode);
                 writer.WriteEntry(link);
                 return;
             }
@@ -512,6 +556,7 @@ public sealed class ImageArchiveService
                 {
                     DataStream = new MemoryStream(bytes, false)
                 };
+                ApplyTarMetadata(file, inode);
                 writer.WriteEntry(file);
                 return;
             }
@@ -526,16 +571,24 @@ public sealed class ImageArchiveService
 
         var children = inode.GetEntries()
             .Where(e => e.Name != "." && e.Name != "..")
-            .OrderBy(e => e.Name, StringComparer.Ordinal)
+            .OrderBy(e => e.Name, FsName.BytewiseComparer)
             .ToList();
         foreach (var child in children)
         {
             var dentry = inode.Lookup(child.Name);
             if (dentry == null || dentry.Inode == null)
                 continue;
-            var childRel = string.IsNullOrEmpty(relPath) ? child.Name : relPath + "/" + child.Name;
+            var childName = child.Name.ToString();
+            var childRel = string.IsNullOrEmpty(relPath) ? childName : relPath + "/" + childName;
             WriteDentryTreeToTar(writer, dentry, mount, childRel);
         }
+    }
+
+    private static void ApplyTarMetadata(PaxTarEntry entry, Inode inode)
+    {
+        entry.Mode = (UnixFileMode)(inode.Mode & 0x0FFF);
+        entry.Uid = inode.Uid;
+        entry.Gid = inode.Gid;
     }
 
     private static byte[] ReadAllInodeBytes(Dentry dentry, Mount mount)
@@ -969,7 +1022,11 @@ internal sealed record OciImageConfig(
     [property: JsonPropertyName("os")] string Os,
     [property: JsonPropertyName("rootfs")] OciRootFs Rootfs,
     [property: JsonPropertyName("history")]
-    List<OciHistory> History);
+    List<OciHistory> History,
+    [property: JsonPropertyName("config")] OciImageRuntimeConfig? Config = null);
+
+internal sealed record OciImageRuntimeConfig(
+    [property: JsonPropertyName("User")] string? User);
 
 internal sealed record OciRootFs(
     [property: JsonPropertyName("type")] string Type,

@@ -10,12 +10,18 @@ internal static class RootfsArchiveLoader
 
     public static SuperBlock LoadTmpfsFromTar(Stream tarStream, DeviceNumberManager deviceNumbers, string sourceName)
     {
+        var fsType = new FileSystemType { Name = "tmpfs", Factory = devMgr => new Tmpfs(devMgr) };
+        return LoadFromTar(tarStream, deviceNumbers, fsType, sourceName);
+    }
+
+    public static SuperBlock LoadFromTar(Stream tarStream, DeviceNumberManager deviceNumbers, FileSystemType fsType,
+        string sourceName, object? data = null)
+    {
         if (tarStream == null) throw new ArgumentNullException(nameof(tarStream));
         if (!tarStream.CanRead) throw new ArgumentException("Tar stream must be readable.", nameof(tarStream));
 
-        var fsType = new FileSystemType { Name = "tmpfs", Factory = devMgr => new Tmpfs(devMgr) };
-        var sb = fsType.CreateFileSystem(deviceNumbers).ReadSuper(fsType, 0, sourceName, null);
-        var root = sb.Root ?? throw new InvalidOperationException("tmpfs root was not created.");
+        var sb = fsType.CreateFileSystem(deviceNumbers).ReadSuper(fsType, 0, sourceName, data);
+        var root = sb.Root ?? throw new InvalidOperationException($"{fsType.Name} root was not created.");
 
         using var archiveStream = OpenPossiblyCompressedTarStream(tarStream);
         var pendingHardLinks = new List<(string Path, string Target)>();
@@ -279,7 +285,7 @@ internal static class RootfsArchiveLoader
                 continue;
             }
 
-            var created = new Dentry(segment, null, current, current.SuperBlock);
+            var created = new Dentry(FsName.FromString(segment), null, current, current.SuperBlock);
             current.Inode.Mkdir(created, mode, 0, 0);
             current = created;
         }
@@ -298,7 +304,7 @@ internal static class RootfsArchiveLoader
             parent.Inode.Unlink(name);
         }
 
-        var fileDentry = new Dentry(name, null, parent, parent.SuperBlock);
+        var fileDentry = new Dentry(FsName.FromString(name), null, parent, parent.SuperBlock);
         parent.Inode.Create(fileDentry, mode, 0, 0);
 
         if (data.Length == 0)
@@ -328,7 +334,7 @@ internal static class RootfsArchiveLoader
             parent.Inode.Unlink(name);
         }
 
-        var symlinkDentry = new Dentry(name, null, parent, parent.SuperBlock);
+        var symlinkDentry = new Dentry(FsName.FromString(name), null, parent, parent.SuperBlock);
         parent.Inode.Symlink(symlinkDentry, target, 0, 0);
     }
 
@@ -351,7 +357,7 @@ internal static class RootfsArchiveLoader
             parent.Inode.Unlink(name);
         }
 
-        var linkDentry = new Dentry(name, null, parent, parent.SuperBlock);
+        var linkDentry = new Dentry(FsName.FromString(name), null, parent, parent.SuperBlock);
         parent.Inode.Link(linkDentry, target.Inode);
     }
 

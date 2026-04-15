@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -18,19 +19,18 @@ public enum EngineCloneMemoryMode
 
 public class Engine : IDisposable
 {
+    internal const uint BlockDumpMagic = 0x324b4c42; // "BLK2"
+    internal const int BlockDumpFormatVersion = 2;
+
     private static readonly ConcurrentDictionary<nuint, ConcurrentDictionary<nint, byte>> MmuAttachmentRegistry = new();
     private MmuHandle _currentMmu = null!;
     private bool _disposed;
     private GCHandle _gcHandle;
 
-    public Engine()
-        : this(null)
+    public unsafe Engine(MemoryRuntimeContext memoryContext)
     {
-    }
-
-    public unsafe Engine(MemoryRuntimeContext? memoryContext)
-    {
-        MemoryContext = memoryContext ?? MemoryRuntimeContext.Default;
+        ArgumentNullException.ThrowIfNull(memoryContext);
+        MemoryContext = memoryContext;
         State = X86Native.Create();
         if (State == IntPtr.Zero)
             throw new InvalidOperationException("Failed to create Fiberish state");
@@ -49,16 +49,16 @@ public class Engine : IDisposable
 
     protected Engine(bool mock)
     {
-        MemoryContext = MemoryRuntimeContext.Default;
+        MemoryContext = new MemoryRuntimeContext();
         if (mock)
             State = IntPtr.Zero;
         else
             throw new ArgumentException("Use parameterless constructor for real engine", nameof(mock));
     }
 
-    internal unsafe Engine(IntPtr state)
+    internal unsafe Engine(IntPtr state, MemoryRuntimeContext memoryContext)
     {
-        MemoryContext = MemoryRuntimeContext.Default;
+        MemoryContext = memoryContext;
         State = state;
         _gcHandle = GCHandle.Alloc(this);
         X86Native.SetFaultCallback(State, &OnNativeFault, GCHandle.ToIntPtr(_gcHandle));
@@ -72,8 +72,10 @@ public class Engine : IDisposable
     public IntPtr State { get; private set; }
     internal GCHandle GcHandle => _gcHandle;
     internal long AddressSpaceMapSequenceSeen { get; set; }
-    public nuint CurrentMmuIdentity => _currentMmu.Identity;
-    public MmuHandle CurrentMmu => _currentMmu.AddRefHandle();
+    internal nuint CurrentMmuIdentityInternal => _currentMmu.Identity;
+    internal MmuHandle CurrentMmuInternal => _currentMmu.AddRefHandle();
+    internal nuint CurrentMmuIdentity => CurrentMmuIdentityInternal;
+    internal MmuHandle CurrentMmu => CurrentMmuInternal;
 
     // Callbacks
     public Func<Engine, uint, bool, bool>? FaultHandler { get; set; }
@@ -309,7 +311,7 @@ public class Engine : IDisposable
         if (newState == IntPtr.Zero)
             throw new InvalidOperationException("Failed to clone Fiberish state.");
 
-        var newEngine = new Engine(newState)
+        var newEngine = new Engine(newState, MemoryContext)
         {
             FaultHandler = FaultHandler,
             InterruptHandler = InterruptHandler,
@@ -319,20 +321,20 @@ public class Engine : IDisposable
 
         if (skipMmu)
         {
-            using var detached = newEngine.DetachMmu();
+            using var detached = newEngine.DetachOwnedMmuHandle();
         }
 
         return newEngine;
     }
 
-    public void ShareMmuFrom(Engine source)
+    internal void ShareMmuFrom(Engine source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        using var handle = source.CurrentMmu;
-        ReplaceMmu(handle);
+        using var handle = source.CurrentMmuInternal;
+        AttachOwnedMmuHandle(handle);
     }
 
-    public void ReplaceMmu(MmuHandle mmu)
+    internal void AttachOwnedMmuHandle(MmuHandle mmu)
     {
         AssertSchedulerThread();
         ArgumentNullException.ThrowIfNull(mmu);
@@ -367,7 +369,18 @@ public class Engine : IDisposable
         }
     }
 
-    public MmuHandle DetachMmu()
+    internal MmuHandle CaptureCurrentMmuHandle()
+    {
+        AssertSchedulerThread();
+        return _currentMmu.AddRefHandle();
+    }
+
+    internal void ReplaceMmu(MmuHandle mmu)
+    {
+        AttachOwnedMmuHandle(mmu);
+    }
+
+    internal MmuHandle DetachOwnedMmuHandle()
     {
         AssertSchedulerThread();
         using var previous = _currentMmu.AddRefHandle();
@@ -400,6 +413,11 @@ public class Engine : IDisposable
         return detached;
     }
 
+    internal MmuHandle DetachMmu()
+    {
+        return DetachOwnedMmuHandle();
+    }
+
     public void MemMap(uint addr, uint size, byte perms)
     {
         X86Native.MemMap(State, addr, size, perms);
@@ -419,32 +437,47 @@ public class Engine : IDisposable
         return (IntPtr)X86Native.AllocatePage(State, addr, perms);
     }
 
-    /// <summary>
-    ///     Map external memory to guest address. Caller owns the memory.
-    ///     Useful for mmap passthrough, shared memory, etc.
-    /// </summary>
-    public unsafe bool MapExternalPage(uint addr, IntPtr externalPage, byte perms)
+    internal unsafe bool MapManagedPage(uint addr, IntPtr hostPage, byte perms)
     {
-        return X86Native.MapExternalPage(State, addr, (void*)externalPage, perms) != 0;
-    }
-
-    /// <summary>
-    ///     DEPRECATED: Use CopyToUser instead. This is slow (byte-by-byte native calls) and has recursive fault risk.
-    /// </summary>
-    [Obsolete("Use CopyToUser instead. MemWrite is slow and risks recursive faults.")]
-    public unsafe void MemWrite(uint addr, ReadOnlySpan<byte> data)
-    {
-        EnsureAddressSpaceSynchronized();
-        fixed (byte* p = data)
-        {
-            X86Native.MemWrite(State, addr, p, (uint)data.Length);
-        }
+        return X86Native.MapManagedPage(State, addr, (void*)hostPage, perms) != 0;
     }
 
     public unsafe IntPtr GetPhysicalAddressSafe(uint vaddr, bool isWrite)
     {
         EnsureAddressSpaceSynchronized();
-        return (IntPtr)X86Native.ResolvePtr(State, vaddr, isWrite ? 1 : 0);
+        return (IntPtr)(isWrite ? X86Native.ResolvePtrForWrite(State, vaddr) : X86Native.ResolvePtrForRead(State, vaddr));
+    }
+
+    public unsafe bool TryGetWritableUserBuffer(uint vaddr, int maxLen, out Span<byte> buffer)
+    {
+        EnsureAddressSpaceSynchronized();
+
+        if (maxLen < 0)
+        {
+            buffer = default;
+            return false;
+        }
+
+        if (maxLen == 0)
+        {
+            buffer = Span<byte>.Empty;
+            return true;
+        }
+
+        var ptr = X86Native.ResolvePtrForWrite(State, vaddr);
+        if (ptr == null && TryResolveUserAccessFault(vaddr, true))
+            ptr = X86Native.ResolvePtrForWrite(State, vaddr);
+
+        if (ptr == null)
+        {
+            buffer = default;
+            return false;
+        }
+
+        var pageOffset = vaddr & 0xFFF;
+        var chunkLen = Math.Min(maxLen, 4096 - (int)pageOffset);
+        buffer = new Span<byte>((byte*)ptr, chunkLen);
+        return true;
     }
 
     public unsafe bool CopyToUser(uint vaddr, ReadOnlySpan<byte> data)
@@ -458,10 +491,10 @@ public class Engine : IDisposable
             while (written < len)
             {
                 var currAddr = vaddr + (uint)written;
-                var ptr = X86Native.ResolvePtr(State, currAddr, 1); // 1 = Write
+                var ptr = X86Native.ResolvePtrForWrite(State, currAddr);
                 if (ptr == null)
-                    if (PageFaultResolver != null && PageFaultResolver(currAddr, true))
-                        ptr = X86Native.ResolvePtr(State, currAddr, 1);
+                    if (TryResolveUserAccessFault(currAddr, true))
+                        ptr = X86Native.ResolvePtrForWrite(State, currAddr);
 
                 if (ptr == null) return false;
 
@@ -487,10 +520,10 @@ public class Engine : IDisposable
             while (read < len)
             {
                 var currAddr = vaddr + (uint)read;
-                var ptr = X86Native.ResolvePtr(State, currAddr, 0); // 0 = Read
+                var ptr = X86Native.ResolvePtrForRead(State, currAddr);
                 if (ptr == null)
-                    if (PageFaultResolver != null && PageFaultResolver(currAddr, false))
-                        ptr = X86Native.ResolvePtr(State, currAddr, 0);
+                    if (TryResolveUserAccessFault(currAddr, false))
+                        ptr = X86Native.ResolvePtrForRead(State, currAddr);
 
                 if (ptr == null) return false;
 
@@ -503,6 +536,17 @@ public class Engine : IDisposable
         }
 
         return true;
+    }
+
+    private bool TryResolveUserAccessFault(uint addr, bool isWrite)
+    {
+        // While servicing a guest syscall, invalid user pointers should surface as
+        // -EFAULT to the guest rather than posting SIGSEGV via FiberTask's regular
+        // page-fault path. We still fault in valid-but-not-yet-mapped pages here.
+        if (CurrentSyscallManager?.Mem != null)
+            return CurrentSyscallManager.Mem.HandleFaultDetailed(addr, isWrite, this) == FaultResult.Handled;
+
+        return PageFaultResolver != null && PageFaultResolver(addr, isWrite);
     }
 
     /// <summary>
@@ -520,7 +564,7 @@ public class Engine : IDisposable
             while (read < len)
             {
                 var currAddr = vaddr + (uint)read;
-                var ptr = X86Native.ResolvePtr(State, currAddr, 0); // 0 = Read
+                var ptr = X86Native.ResolvePtrForRead(State, currAddr);
                 if (ptr == null) return read;
 
                 var pageOffset = currAddr & 0xFFF;
@@ -537,38 +581,52 @@ public class Engine : IDisposable
     public unsafe string? ReadStringSafe(uint addr, int limit = 4096)
     {
         EnsureAddressSpaceSynchronized();
-        if (addr == 0) return "";
+        if (addr == 0)
+            return "";
+        if (limit <= 0)
+            return string.Empty;
 
-        var sb = new StringBuilder();
+        var rented = ArrayPool<byte>.Shared.Rent(limit);
         var current = addr;
+        var length = 0;
 
-        while (sb.Length < limit)
+        try
         {
-            var ptr = X86Native.ResolvePtr(State, current, 0); // Read
-            if (ptr == null)
-                if (PageFaultResolver != null && PageFaultResolver(current, false))
-                    ptr = X86Native.ResolvePtr(State, current, 0);
-
-            if (ptr == null) return null; // Fault
-
-            // NOTE: X86_ResolvePtr/resolve_safe returns pointer with offset already applied
-            // So ptr is the exact byte pointer for 'current' address
-            var pageOffset = current & 0xFFF;
-            var p = (byte*)ptr; // Already includes offset
-            var remainingInPage = 4096 - (int)pageOffset;
-
-            for (var i = 0; i < remainingInPage; i++)
+            while (length < limit)
             {
-                var b = p[i];
-                if (b == 0) return sb.ToString();
-                sb.Append((char)b);
-                if (sb.Length >= limit) break;
+                var ptr = X86Native.ResolvePtrForRead(State, current);
+                if (ptr == null)
+                    if (TryResolveUserAccessFault(current, false))
+                        ptr = X86Native.ResolvePtrForRead(State, current);
+
+                if (ptr == null)
+                    return null;
+
+                // NOTE: X86_ResolvePtrForRead/resolve_safe_for_read returns a pointer with the guest-page offset already applied.
+                var pageOffset = current & 0xFFF;
+                var remainingInPage = 4096 - (int)pageOffset;
+                var chunkLength = Math.Min(limit - length, remainingInPage);
+                var source = new ReadOnlySpan<byte>((byte*)ptr, remainingInPage);
+                var chunk = source[..chunkLength];
+                var nulIndex = chunk.IndexOf((byte)0);
+                if (nulIndex >= 0)
+                {
+                    chunk[..nulIndex].CopyTo(rented.AsSpan(length));
+                    length += nulIndex;
+                    return Encoding.UTF8.GetString(rented.AsSpan(0, length));
+                }
+
+                chunk.CopyTo(rented.AsSpan(length));
+                length += chunkLength;
+                current += (uint)chunkLength;
             }
 
-            current += (uint)remainingInPage;
+            return Encoding.UTF8.GetString(rented.AsSpan(0, length));
         }
-
-        return sb.ToString();
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+        }
     }
 
     public virtual uint RegRead(Reg reg)
@@ -653,6 +711,17 @@ public class Engine : IDisposable
         X86Native.ResetCodeCacheByRange(State, addr, size);
     }
 
+    public unsafe void InvalidateCodeCacheHostPages(ReadOnlySpan<nint> hostPages)
+    {
+        AssertNotDisposed();
+        if (hostPages.Length == 0) return;
+
+        fixed (nint* pHostPages = hostPages)
+        {
+            X86Native.InvalidateCodeCacheHostPages(State, (IntPtr*)pHostPages, (nuint)hostPages.Length);
+        }
+    }
+
     public void FlushMmuTlbOnly()
     {
         AssertNotDisposed();
@@ -672,7 +741,7 @@ public class Engine : IDisposable
     }
 
     /// <summary>
-    ///     Reset entire native MMU page directory + JIT cache.
+    ///     Reset entire native MMU page directory + translated block cache.
     ///     Used during execve to clear all stale native pages before loading new binary.
     /// </summary>
     public void ResetMemory()
@@ -714,31 +783,6 @@ public class Engine : IDisposable
         return result;
     }
 
-    public unsafe JccProfileStat[] GetJccProfileStats()
-    {
-        var count = (int)X86Native.GetJccProfileCount(State);
-        if (count <= 0) return Array.Empty<JccProfileStat>();
-
-        var buffer = new X86Native.JccProfileEntry[count];
-        fixed (X86Native.JccProfileEntry* p = buffer)
-        {
-            var actual = (int)X86Native.GetJccProfileStats(State, p, (nuint)buffer.Length);
-            if (actual <= 0) return Array.Empty<JccProfileStat>();
-            if (actual < buffer.Length) Array.Resize(ref buffer, actual);
-        }
-
-        var result = new JccProfileStat[buffer.Length];
-        for (var i = 0; i < buffer.Length; i++)
-            result[i] = new JccProfileStat(
-                buffer[i].Handler,
-                buffer[i].Taken,
-                buffer[i].NotTaken,
-                buffer[i].CacheHit,
-                buffer[i].CacheMiss);
-
-        return result;
-    }
-
     public unsafe BlockStatsSnapshot GetBlockStats()
     {
         X86Native.BlockStats native = default;
@@ -764,10 +808,7 @@ public class Engine : IDisposable
             native.BlockConcatRejectCrossPage,
             native.BlockConcatRejectSizeLimit,
             native.BlockConcatRejectLoop,
-            native.BlockConcatRejectTargetMissing,
-            native.JitCompileAttempts,
-            native.JitCompileSuccess,
-            native.JitCompileFailure);
+            native.BlockConcatRejectTargetMissing);
     }
 
     public int GetBlockCount()
@@ -797,10 +838,26 @@ public class Engine : IDisposable
 
         using var writer = new BinaryWriter(output, Encoding.UTF8, true);
         var imageBase = GetNativeImageBase().ToInt64();
-        writer.Write((ulong)imageBase);
-
         var blocks = GetBlockPointers();
+        var handlerTable = BuildBlockDumpHandlerTable();
+
+        writer.Write(BlockDumpMagic);
+        writer.Write(BlockDumpFormatVersion);
+        writer.Write((ulong)imageBase);
         writer.Write(blocks.Length);
+        writer.Write(handlerTable.Count);
+        foreach (var handler in handlerTable)
+        {
+            writer.Write(handler.HandlerId);
+            writer.Write(handler.OpId);
+            writer.Write(unchecked((ulong)handler.HandlerPtr.ToInt64()));
+            WriteLengthPrefixedUtf8(writer, handler.Symbol);
+        }
+
+        var handlerIdsByPtr = new Dictionary<nint, int>(handlerTable.Count);
+        foreach (var handler in handlerTable)
+            if (handler.HandlerPtr != IntPtr.Zero)
+                handlerIdsByPtr[handler.HandlerPtr] = handler.HandlerId;
 
         foreach (var blockPtr in blocks)
         {
@@ -828,18 +885,47 @@ public class Engine : IDisposable
                 writer.Write(ExtractDumpImm(op));
                 writer.Write(0u);
                 writer.Write(op.handler.ToInt64());
+                var handlerId = handlerIdsByPtr.TryGetValue(op.handler, out var knownHandlerId)
+                    ? knownHandlerId
+                    : X86Native.GetHandlerId(op.handler);
+                writer.Write(handlerId);
             }
         }
     }
 
-    private static ulong PackDumpMem(X86Native.DecodedOp op)
+    internal static void WriteLengthPrefixedUtf8(BinaryWriter writer, string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        writer.Write(bytes.Length);
+        writer.Write(bytes);
+    }
+
+    internal static List<BlockDumpHandlerEntry> BuildBlockDumpHandlerTable()
+    {
+        var handlerCount = X86Native.GetHandlerCount();
+        if (handlerCount <= 0)
+            return [];
+
+        var handlers = new List<BlockDumpHandlerEntry>(handlerCount);
+        for (var handlerId = 0; handlerId < handlerCount; handlerId++)
+        {
+            var handlerPtr = X86Native.GetHandlerById(handlerId);
+            var symbol = X86Native.GetHandlerSymbolById(handlerId) ?? string.Empty;
+            var opId = handlerPtr != IntPtr.Zero ? X86Native.GetOpIdForHandler(handlerPtr) : -1;
+            handlers.Add(new BlockDumpHandlerEntry(handlerId, handlerPtr, opId, symbol));
+        }
+
+        return handlers;
+    }
+
+    internal static ulong PackDumpMem(X86Native.DecodedOp op)
     {
         if (!HasMem(op.meta))
             return 0;
         return ((ulong)op.ea_desc << 32) | op.disp;
     }
 
-    private static uint ExtractDumpImm(X86Native.DecodedOp op)
+    internal static uint ExtractDumpImm(X86Native.DecodedOp op)
     {
         return HasImm(op.meta) ? op.imm : 0u;
     }
@@ -898,16 +984,11 @@ public class Engine : IDisposable
     {
         Dispose(false);
     }
+
+    internal sealed record BlockDumpHandlerEntry(int HandlerId, IntPtr HandlerPtr, int OpId, string Symbol);
 }
 
 public readonly record struct HandlerProfileStat(IntPtr Handler, ulong ExecCount);
-
-public readonly record struct JccProfileStat(
-    IntPtr Handler,
-    ulong Taken,
-    ulong NotTaken,
-    ulong CacheHit,
-    ulong CacheMiss);
 
 public readonly record struct BlockStatsSnapshot(
     ulong BlockCount,
@@ -922,7 +1003,4 @@ public readonly record struct BlockStatsSnapshot(
     ulong BlockConcatRejectCrossPage,
     ulong BlockConcatRejectSizeLimit,
     ulong BlockConcatRejectLoop,
-    ulong BlockConcatRejectTargetMissing,
-    ulong JitCompileAttempts,
-    ulong JitCompileSuccess,
-    ulong JitCompileFailure);
+    ulong BlockConcatRejectTargetMissing);

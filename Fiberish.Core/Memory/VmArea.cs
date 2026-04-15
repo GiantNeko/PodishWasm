@@ -34,6 +34,7 @@ public class VmArea
     public LinuxFile? File => FileMapping?.File;
     public long Offset { get; set; }
     public ulong VmPgoff { get; set; }
+    public bool DontFork { get; set; }
 
     public string Name { get; set; } = string.Empty;
     public AddressSpace? VmMapping { get; set; }
@@ -43,38 +44,13 @@ public class VmArea
     ///     Null for MAP_SHARED and other non-private mappings.
     /// </summary>
     public AnonVma? VmAnonVma { get; set; }
+    public uint SyntheticZeroStart { get; set; }
+    public uint SyntheticZeroEnd { get; set; }
 
     public uint Length => End - Start;
-
-    public uint VmStart
-    {
-        get => Start;
-        set => Start = value;
-    }
-
-    public uint VmEnd
-    {
-        get => End;
-        set => End = value;
-    }
-
-    public MapFlags VmFlags
-    {
-        get => Flags;
-        set => Flags = value;
-    }
-
-    public Protection VmPageProt
-    {
-        get => Perms;
-        set => Perms = value;
-    }
-
-    public LinuxFile? VmFile => File;
-    public AddressSpace? VmAddressSpace => VmMapping;
+    public bool HasSyntheticZeroRange => SyntheticZeroStart < SyntheticZeroEnd;
 
     public bool IsFileBacked => File != null;
-    public bool IsPrivateMapping => (Flags & MapFlags.Private) != 0 && VmAnonVma != null;
 
     public uint GetPageIndex(uint guestPageStart)
     {
@@ -89,6 +65,11 @@ public class VmArea
     public long GetRelativeOffsetForPageIndex(uint pageIndex)
     {
         return (long)(pageIndex - checked((uint)VmPgoff)) * LinuxConstants.PageSize;
+    }
+
+    public uint GetGuestPageStart(uint pageIndex)
+    {
+        return Start + (uint)GetRelativeOffsetForPageIndex(pageIndex);
     }
 
     public long GetAbsoluteFileOffsetForPageIndex(uint pageIndex)
@@ -124,6 +105,53 @@ public class VmArea
         return LinuxConstants.PageSize;
     }
 
+    public void SetSyntheticZeroRange(uint start, uint end)
+    {
+        SyntheticZeroStart = start;
+        SyntheticZeroEnd = end;
+        TrimSyntheticZeroRangeToBounds();
+    }
+
+    public void TrimSyntheticZeroRangeToBounds()
+    {
+        if (!HasSyntheticZeroRange || End <= Start)
+        {
+            SyntheticZeroStart = 0;
+            SyntheticZeroEnd = 0;
+            return;
+        }
+
+        var clampedStart = SyntheticZeroStart < Start ? Start : SyntheticZeroStart;
+        var clampedEnd = SyntheticZeroEnd > End ? End : SyntheticZeroEnd;
+        if (clampedStart >= clampedEnd)
+        {
+            SyntheticZeroStart = 0;
+            SyntheticZeroEnd = 0;
+            return;
+        }
+
+        SyntheticZeroStart = clampedStart;
+        SyntheticZeroEnd = clampedEnd;
+    }
+
+    public bool TryGetSyntheticZeroPageSlice(uint guestPageStart, out int zeroOffset, out int zeroLength)
+    {
+        zeroOffset = 0;
+        zeroLength = 0;
+        if (!HasSyntheticZeroRange)
+            return false;
+
+        var pageEnd = checked(guestPageStart + LinuxConstants.PageSize);
+        var overlapStart = SyntheticZeroStart > guestPageStart ? SyntheticZeroStart : guestPageStart;
+        var overlapEnd = SyntheticZeroEnd < pageEnd ? SyntheticZeroEnd : pageEnd;
+        if (overlapStart >= overlapEnd)
+            return false;
+
+        zeroOffset = checked((int)(overlapStart - guestPageStart));
+        zeroLength = checked((int)(overlapEnd - overlapStart));
+        return true;
+    }
+
     public VmArea Clone()
     {
         VmMapping?.AddRef();
@@ -140,9 +168,12 @@ public class VmArea
             FileMapping = clonedFileMapping,
             Offset = Offset,
             VmPgoff = VmPgoff,
+            DontFork = DontFork,
             Name = Name,
             VmMapping = VmMapping,
-            VmAnonVma = privateObj
+            VmAnonVma = privateObj,
+            SyntheticZeroStart = SyntheticZeroStart,
+            SyntheticZeroEnd = SyntheticZeroEnd
         };
     }
 }

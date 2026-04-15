@@ -1,10 +1,12 @@
+using Fiberish.Memory;
 using Fiberish.Native;
 
 namespace Fiberish.VFS;
 
 public class Tmpfs : FileSystem
 {
-    public Tmpfs(DeviceNumberManager? devManager = null) : base(devManager)
+    public Tmpfs(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext)
     {
         Name = "tmpfs";
     }
@@ -12,13 +14,13 @@ public class Tmpfs : FileSystem
     public override SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data)
     {
         var sizeLimitBytes = ParseSizeLimitBytes(data);
-        var sb = new TmpfsSuperBlock(fsType, DevManager, sizeLimitBytes);
+        var sb = new TmpfsSuperBlock(fsType, DevManager, sizeLimitBytes, MemoryContext);
         var rootInode = sb.AllocInode();
         rootInode.Type = InodeType.Directory;
         rootInode.Mode = 0x1FF;
         rootInode.SetInitialLinkCount(2, "Tmpfs.ReadSuper.root");
 
-        sb.Root = new Dentry("/", rootInode, null, sb);
+        sb.Root = new Dentry(FsName.Empty, rootInode, null, sb);
         sb.Root.Parent = sb.Root;
 
         return sb;
@@ -94,8 +96,8 @@ public class TmpfsSuperBlock : IndexedMemorySuperBlock
 {
     private long _usedDataBytes;
 
-    public TmpfsSuperBlock(FileSystemType type, DeviceNumberManager devManager, long sizeLimitBytes = 0) : base(type,
-        devManager)
+    public TmpfsSuperBlock(FileSystemType type, DeviceNumberManager devManager, long sizeLimitBytes = 0,
+        MemoryRuntimeContext? memoryContext = null) : base(type, devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         SizeLimitBytes = sizeLimitBytes;
     }
@@ -159,15 +161,21 @@ public class TmpfsInode : IndexedMemoryInode
     public bool IsMemfd { get; set; }
     public bool AllowSealing { get; set; }
     public uint SealFlags { get; private set; } = F_SEAL_SEAL;
+    public bool IsMemfdExecutable { get; private set; }
+    public bool IsMemfdNoExecSealed { get; private set; }
+    public string MemfdDisplayName { get; private set; } = "anon";
 
-    public void InitializeMemfd(bool allowSealing)
+    private TmpfsSuperBlock TmpfsSb => (TmpfsSuperBlock)SuperBlock;
+
+    public void InitializeMemfd(string displayName, bool allowSealing, bool executable = false, bool noExecSeal = false)
     {
         IsMemfd = true;
         AllowSealing = allowSealing;
         SealFlags = allowSealing ? 0u : F_SEAL_SEAL;
+        IsMemfdExecutable = executable;
+        IsMemfdNoExecSealed = noExecSeal;
+        MemfdDisplayName = string.IsNullOrEmpty(displayName) ? "anon" : displayName;
     }
-
-    private TmpfsSuperBlock TmpfsSb => (TmpfsSuperBlock)SuperBlock;
 
     public int AddSeals(uint seals)
     {
@@ -187,10 +195,10 @@ public class TmpfsInode : IndexedMemoryInode
         return IsMemfd ? (int)SealFlags : -(int)Errno.EINVAL;
     }
 
-    protected override int BackendWrite(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
+    protected override int WriteToPageCache(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
         if (Type != InodeType.File)
-            return base.BackendWrite(linuxFile, buffer, offset);
+            return base.WriteToPageCache(linuxFile, buffer, offset);
         if (offset < 0)
             return -(int)Errno.EINVAL;
 
@@ -216,7 +224,7 @@ public class TmpfsInode : IndexedMemoryInode
 
         try
         {
-            var rc = base.BackendWrite(linuxFile, buffer, offset);
+            var rc = base.WriteToPageCache(linuxFile, buffer, offset);
             if (rc < 0 && growth > 0)
                 TmpfsSb.ReleaseDataBytes(growth);
             return rc;

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Fiberish.Auth.Permission;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -35,8 +36,8 @@ internal sealed record UnixSocketDebugDequeueResult(
     int FdCount,
     UnixSocketDebugState StateAfter);
 
-public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ISocketEndpointOps, ISocketDataOps,
-    ISocketOptionOps
+public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource,
+    ISocketEndpointOps, ISocketDataOps, ISocketOptionOps
 {
     // Backpressure: track queued bytes to limit memory usage
     private const int MaxSendBuffer = 262144; // 256KB
@@ -144,6 +145,22 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
         }
     }
 
+    IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile file,
+        IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        var scheduler = dispatcher.Scheduler
+                        ?? throw new InvalidOperationException(
+                            "Unix socket readiness wait requires an explicit scheduler.");
+        using (EnterStateScope())
+        {
+            var readWatch = new QueueReadinessWatch(PollEvents.POLLIN, IsReadReady, _readWaitQueue,
+                _readWaitQueue.Reset);
+            var writeWatch = BuildWriteWatch(events);
+            return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, events, readWatch,
+                writeWatch);
+        }
+    }
+
     public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
         var rc = await SendMessageAsync(file, task, buffer, null, flags, null);
@@ -168,7 +185,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
             }
             else
             {
-                var loc = sm.PathWalk(unixAddr.Path);
+                var loc = sm.PathWalker.PathWalk(unixAddr.PathBytes, unixAddr.PathBytes.Length);
                 if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
                 if (loc.Dentry.Inode.Type != InodeType.Socket) return -(int)Errno.ECONNREFUSED;
                 explicitPeer = sm.LookupUnixPathSocket(loc.Dentry.Inode);
@@ -220,7 +237,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
             }
             else
             {
-                var loc = sm.PathWalk(unixAddr.Path);
+                var loc = sm.PathWalker.PathWalk(unixAddr.PathBytes, unixAddr.PathBytes.Length);
                 if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
                 if (loc.Dentry.Inode.Type != InodeType.Socket) return -(int)Errno.ECONNREFUSED;
                 explicitPeer = sm.LookupUnixPathSocket(loc.Dentry.Inode);
@@ -263,22 +280,20 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
             return 0;
         }
 
-        var (parent, name, createErr) = sm.PathWalkForCreate(unixAddr.Path);
+        var (parent, name, createErr) = sm.PathWalker.PathWalkForCreate(unixAddr.PathBytes, unixAddr.PathBytes.Length);
         if (createErr < 0) return createErr;
-        if (!parent.IsValid || string.IsNullOrEmpty(name)) return -(int)Errno.EINVAL;
+        if (!parent.IsValid || name.IsEmpty) return -(int)Errno.EINVAL;
         if (parent.Mount != null && parent.Mount.IsReadOnly) return -(int)Errno.EROFS;
 
-        var existing = sm.PathWalk(unixAddr.Path);
+        var existing = sm.PathWalker.PathWalk(unixAddr.PathBytes, unixAddr.PathBytes.Length);
         if (existing.IsValid) return -(int)Errno.EADDRINUSE;
 
-        var uid = task.Process.EUID;
-        var gid = task.Process.EGID;
-        var mode = DacPolicy.ApplyUmask(Mode & 0x0FFF, task.Process.Umask);
+        var create = DacPolicy.ComputeCreationMetadata(task.Process, parent.Dentry!.Inode!, Mode & 0x0FFF, false);
         var socketDentry = new Dentry(name, null, parent.Dentry, parent.Dentry!.SuperBlock);
 
         try
         {
-            parent.Dentry.Inode!.Mknod(socketDentry, mode, uid, gid, InodeType.Socket, 0);
+            parent.Dentry.Inode!.Mknod(socketDentry, create.Mode, create.Uid, create.Gid, InodeType.Socket, 0);
         }
         catch (Exception)
         {
@@ -332,7 +347,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
         }
         else
         {
-            var loc = sm.PathWalk(unixAddr.Path);
+            var loc = sm.PathWalker.PathWalk(unixAddr.PathBytes, unixAddr.PathBytes.Length);
             if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
             if (loc.Dentry.Inode.Type != InodeType.Socket) return -(int)Errno.ECONNREFUSED;
             target = sm.LookupUnixPathSocket(loc.Dentry.Inode);
@@ -787,6 +802,17 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
         return _receiveQueue.Count > 0 || _partialBuffer != null || _shutDownRead || _peerWriteClosed;
     }
 
+    private int BytesAvailableLocked()
+    {
+        if (_partialBuffer != null)
+            return _partialBuffer.Length - _partialOffset;
+
+        if (UnixSocketType != SocketType.Stream && _receiveQueue.TryPeek(out var nextMessage))
+            return nextMessage.Data.Length;
+
+        return _queuedBytes;
+    }
+
     private QueueReadinessWatch BuildWriteWatch(short events)
     {
         if ((events & PollEvents.POLLOUT) == 0 || _listening || _shutDownWrite || _peer == null || _peer._shutDownRead)
@@ -804,6 +830,53 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IS
     public override IDisposable? RegisterWaitHandle(LinuxFile file, Action callback, short events)
     {
         return null;
+    }
+
+    public override IDisposable? RegisterEdgeTriggeredWaitHandle(LinuxFile file, Action callback, short events)
+    {
+        using (EnterStateScope())
+        {
+            var readWatch = new QueueReadinessWatch(PollEvents.POLLIN, IsReadReady, _readWaitQueue,
+                _readWaitQueue.Reset);
+            var writeWatch = BuildWriteWatch(events);
+            return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, _scheduler, events, readWatch,
+                writeWatch);
+        }
+    }
+
+    public override int Ioctl(LinuxFile linuxFile, FiberTask task, uint request, uint arg)
+    {
+        var engine = task.CPU;
+        switch (request)
+        {
+            case LinuxConstants.FIONBIO:
+            {
+                Span<byte> valBuf = stackalloc byte[4];
+                if (!engine.CopyFromUser(arg, valBuf))
+                    return -(int)Errno.EFAULT;
+
+                var val = MemoryMarshal.Read<int>(valBuf);
+                if (val != 0)
+                    linuxFile.Flags |= FileFlags.O_NONBLOCK;
+                else
+                    linuxFile.Flags &= ~FileFlags.O_NONBLOCK;
+                return 0;
+            }
+            case LinuxConstants.FIONREAD:
+            {
+                int available;
+                using (EnterStateScope())
+                {
+                    available = BytesAvailableLocked();
+                }
+
+                Span<byte> valBuf = stackalloc byte[4];
+                MemoryMarshal.Write(valBuf, in available);
+                return engine.CopyToUser(arg, valBuf) ? 0 : -(int)Errno.EFAULT;
+            }
+            default:
+                return base.Ioctl(linuxFile, task, request, arg);
+        }
     }
 
     public override async ValueTask<AwaitResult> WaitForRead(LinuxFile file, FiberTask task)

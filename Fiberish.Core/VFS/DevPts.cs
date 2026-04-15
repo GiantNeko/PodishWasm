@@ -1,3 +1,4 @@
+using Fiberish.Memory;
 using Fiberish.Core;
 using Fiberish.Core.VFS.TTY;
 using Fiberish.Native;
@@ -9,7 +10,7 @@ namespace Fiberish.VFS;
 /// <summary>
 ///     Inode for a PTY slave device in devpts (/dev/pts/N).
 /// </summary>
-public class PtySlaveInode : Inode, ITaskWaitSource, IDispatcherWaitSource
+public class PtySlaveInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
     private readonly ILogger _logger;
 
@@ -47,6 +48,22 @@ public class PtySlaveInode : Inode, ITaskWaitSource, IDispatcherWaitSource
             var readWatch = new QueueReadinessWatch(POLLIN, () => PtyPair.Slave.IsReadReady,
                 PtyPair.Slave.DataAvailable, PtyPair.Slave.DataAvailable.Reset);
             return QueueReadinessRegistration.RegisterHandle(callback, scheduler, events, readWatch);
+        }
+
+        return null;
+    }
+
+    IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile linuxFile,
+        IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        var scheduler = dispatcher.Scheduler
+                        ?? throw new InvalidOperationException("PTY slave wait requires an explicit scheduler.");
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) != 0)
+        {
+            var readWatch = new QueueReadinessWatch(POLLIN, () => PtyPair.Slave.IsReadReady,
+                PtyPair.Slave.DataAvailable, PtyPair.Slave.DataAvailable.Reset);
+            return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, events, readWatch);
         }
 
         return null;
@@ -160,7 +177,7 @@ public class PtySlaveInode : Inode, ITaskWaitSource, IDispatcherWaitSource
 /// <summary>
 ///     Inode for the PTY master multiplexer (/dev/ptmx).
 /// </summary>
-public class PtmxInode : Inode, ITaskWaitSource, IDispatcherWaitSource
+public class PtmxInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
     private readonly ISignalBroadcaster _broadcaster;
     private readonly ILogger _logger;
@@ -200,6 +217,26 @@ public class PtmxInode : Inode, ITaskWaitSource, IDispatcherWaitSource
                 new QueueReadinessWatch(POLLIN, () => pair.Master.HasDataAvailable, pair.Master.DataAvailable,
                     pair.Master.DataAvailable.Reset);
             return QueueReadinessRegistration.RegisterHandle(callback, scheduler, events, readWatch);
+        }
+
+        return null;
+    }
+
+    IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile linuxFile,
+        IReadyDispatcher dispatcher, Action callback, short events)
+    {
+        if (linuxFile.PrivateData is not PtyPair pair)
+            return null;
+
+        var scheduler = dispatcher.Scheduler
+                        ?? throw new InvalidOperationException("PTY master wait requires an explicit scheduler.");
+        const short POLLIN = 0x0001;
+        if ((events & POLLIN) != 0)
+        {
+            var readWatch =
+                new QueueReadinessWatch(POLLIN, () => pair.Master.HasDataAvailable, pair.Master.DataAvailable,
+                    pair.Master.DataAvailable.Reset);
+            return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, events, readWatch);
         }
 
         return null;
@@ -371,7 +408,8 @@ public class DevPtsSuperBlock : SuperBlock
     private readonly Dictionary<int, Dentry> _slaveDentries = new();
 
     public DevPtsSuperBlock(PtyManager ptyManager, ISignalBroadcaster broadcaster, ILogger logger,
-        DeviceNumberManager? devManager = null) : base(devManager)
+        DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         _ptyManager = ptyManager;
         _broadcaster = broadcaster;
@@ -384,14 +422,14 @@ public class DevPtsSuperBlock : SuperBlock
         // Create root directory
         Type = new FileSystemType { Name = "devpts" };
         var rootInode = new DevPtsDirectoryInode(this, ptyManager, logger);
-        Root = new Dentry("", rootInode, null, this);
+        Root = new Dentry(FsName.Empty, rootInode, null, this);
     }
 
     private void OnPtyCreated(int index, PtyPair pair)
     {
         // Create a dentry for the slave device
         var slaveInode = new PtySlaveInode(this, pair, _logger);
-        var dentry = new Dentry(index.ToString(), slaveInode, Root, this);
+        var dentry = new Dentry(FsName.FromString(index.ToString()), slaveInode, Root, this);
         Root.CacheChild(dentry, "DevPtsSuperBlock.OnPtyCreated");
         _slaveDentries[index] = dentry;
         _logger.LogInformation("[DevPts] Created slave dentry for PTY index={Index}", index);
@@ -427,8 +465,13 @@ public class DevPtsDirectoryInode : Inode
 
     public override Dentry? Lookup(string name)
     {
+        return FsEncoding.TryEncodeUtf8(name, out var encoded) ? Lookup(encoded) : null;
+    }
+
+    public override Dentry? Lookup(ReadOnlySpan<byte> name)
+    {
         // Check if the name is a number (PTY index)
-        if (!int.TryParse(name, out var index))
+        if (!FsEncoding.TryParseAsciiInt32(name, out var index))
             return null;
 
         // Check if the PTY exists
@@ -464,7 +507,8 @@ public class DevPtsFileSystem : FileSystem
     private readonly PtyManager _ptyManager;
 
     public DevPtsFileSystem(DeviceNumberManager? devManager = null, PtyManager? ptyManager = null,
-        ISignalBroadcaster? broadcaster = null, ILogger? logger = null) : base(devManager)
+        ISignalBroadcaster? broadcaster = null, ILogger? logger = null,
+        MemoryRuntimeContext? memoryContext = null) : base(devManager, memoryContext)
     {
         Name = "devpts";
         _logger = logger ?? NullLogger.Instance;
@@ -474,7 +518,7 @@ public class DevPtsFileSystem : FileSystem
 
     public override SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data)
     {
-        return new DevPtsSuperBlock(_ptyManager, _broadcaster, _logger, DevManager);
+        return new DevPtsSuperBlock(_ptyManager, _broadcaster, _logger, DevManager, MemoryContext);
     }
 }
 

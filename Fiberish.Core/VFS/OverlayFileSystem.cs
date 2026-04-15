@@ -10,7 +10,8 @@ namespace Fiberish.VFS;
 
 public class OverlayFileSystem : FileSystem
 {
-    public OverlayFileSystem(DeviceNumberManager? devManager = null) : base(devManager)
+    public OverlayFileSystem(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext)
     {
         Name = "overlay";
     }
@@ -43,11 +44,11 @@ public class OverlayFileSystem : FileSystem
         if (upper == null)
             throw new ArgumentException("OverlayFS requires an upper layer");
 
-        var sb = new OverlaySuperBlock(fsType, lowers, upper, DevManager);
+        var sb = new OverlaySuperBlock(fsType, lowers, upper, DevManager, MemoryContext);
         var lowerRoots = options.LowerRoots?.Where(r => r != null).ToList() ??
                          lowers.Select(l => l.Root).Where(r => r != null).ToList();
         var upperRoot = options.UpperRoot ?? upper.Root;
-        sb.Root = new Dentry("/", new OverlayInode(sb, lowerRoots!, upperRoot), null, sb);
+        sb.Root = new Dentry(FsName.Empty, new OverlayInode(sb, lowerRoots!, upperRoot), null, sb);
         sb.Root.Parent = sb.Root;
 
         return sb;
@@ -71,10 +72,11 @@ public class OverlaySuperBlock : SuperBlock
     private readonly object _flockSync = new();
     private readonly Dictionary<OverlayNodeStateKey, OverlayNodeState> _nodeStates = new();
     private readonly HashSet<InodeKey> _opaqueDirs = new();
-    private readonly Dictionary<InodeKey, HashSet<string>> _whiteouts = new();
+    private readonly Dictionary<InodeKey, FsNameSet> _whiteouts = new();
 
     public OverlaySuperBlock(FileSystemType type, IReadOnlyList<SuperBlock> lowers, SuperBlock upper,
-        DeviceNumberManager? devManager = null) : base(devManager)
+        DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         if (lowers.Count == 0)
             throw new ArgumentException("OverlayFS requires at least one lower layer", nameof(lowers));
@@ -110,21 +112,21 @@ public class OverlaySuperBlock : SuperBlock
         }
     }
 
-    public void AddWhiteout(InodeKey dirKey, string name)
+    public void AddWhiteout(InodeKey dirKey, ReadOnlySpan<byte> name)
     {
         lock (Lock)
         {
             if (!_whiteouts.TryGetValue(dirKey, out var names))
             {
-                names = new HashSet<string>(StringComparer.Ordinal);
+                names = new FsNameSet();
                 _whiteouts[dirKey] = names;
             }
 
-            names.Add(name);
+            names.Add(FsName.FromBytes(name));
         }
     }
 
-    public void RemoveWhiteout(InodeKey dirKey, string name)
+    public void RemoveWhiteout(InodeKey dirKey, ReadOnlySpan<byte> name)
     {
         lock (Lock)
         {
@@ -133,7 +135,7 @@ public class OverlaySuperBlock : SuperBlock
         }
     }
 
-    public bool HasWhiteout(InodeKey dirKey, string name)
+    public bool HasWhiteout(InodeKey dirKey, ReadOnlySpan<byte> name)
     {
         lock (Lock)
         {
@@ -141,12 +143,12 @@ public class OverlaySuperBlock : SuperBlock
         }
     }
 
-    public IReadOnlyCollection<string> GetWhiteouts(InodeKey dirKey)
+    public IReadOnlyCollection<FsName> GetWhiteouts(InodeKey dirKey)
     {
         lock (Lock)
         {
-            if (!_whiteouts.TryGetValue(dirKey, out var names)) return Array.Empty<string>();
-            return names.ToArray();
+            if (!_whiteouts.TryGetValue(dirKey, out var names)) return Array.Empty<FsName>();
+            return [.. names];
         }
     }
 
@@ -274,7 +276,7 @@ public readonly record struct OverlayNodeStateKey(int Identity)
 public sealed class OverlayNodeState
 {
     private readonly HashSet<OverlayInode> _aliases = [];
-    private readonly Dictionary<string, OverlayNodeState> _children = new(StringComparer.Ordinal);
+    private readonly FsNameMap<OverlayNodeState> _children = new();
     private List<Dentry> _lowerDentries;
 
     public OverlayNodeState(IReadOnlyList<Dentry>? lowers, Dentry? upper)
@@ -291,6 +293,14 @@ public sealed class OverlayNodeState
     {
         lock (SyncRoot)
         {
+            var shouldReplaceUpper = upper != null &&
+                                     UpperDentry != null &&
+                                     !ReferenceEquals(UpperDentry, upper) &&
+                                     IsStaleUpperDentry(UpperDentry);
+
+            if (shouldReplaceUpper)
+                UpperDentry = upper;
+
             if (_lowerDentries.Count == 0 && lowers is { Count: > 0 })
                 _lowerDentries = lowers.Where(d => d != null).ToList();
             if (UpperDentry == null && upper != null)
@@ -330,14 +340,14 @@ public sealed class OverlayNodeState
         }
     }
 
-    public OverlayNodeState GetOrCreateChildState(string name, IReadOnlyList<Dentry>? lowers, Dentry? upper)
+    public OverlayNodeState GetOrCreateChildState(FsName name, IReadOnlyList<Dentry>? lowers, Dentry? upper)
     {
         lock (SyncRoot)
         {
             if (!_children.TryGetValue(name, out var state))
             {
                 state = new OverlayNodeState(lowers, upper);
-                _children[name] = state;
+                _children.Set(name, state);
                 return state;
             }
 
@@ -346,7 +356,7 @@ public sealed class OverlayNodeState
         }
     }
 
-    public bool TryRemoveChildState(string name, OverlayNodeState expected)
+    public bool TryRemoveChildState(FsName name, OverlayNodeState expected)
     {
         lock (SyncRoot)
         {
@@ -356,17 +366,22 @@ public sealed class OverlayNodeState
         }
     }
 
-    public void AttachChildState(string name, OverlayNodeState state, IReadOnlyList<Dentry>? lowers, Dentry? upper)
+    public void AttachChildState(FsName name, OverlayNodeState state, IReadOnlyList<Dentry>? lowers, Dentry? upper)
     {
         lock (SyncRoot)
         {
             state.UpdateBackings(lowers, upper);
-            _children[name] = state;
+            _children.Set(name, state);
         }
+    }
+
+    private static bool IsStaleUpperDentry(Dentry upper)
+    {
+        return upper.Inode == null;
     }
 }
 
-public class OverlayInode : Inode
+public class OverlayInode : MappingBackedInode
 {
     private readonly Dictionary<LinuxFile, Inode> _openBackingByFile = [];
     private readonly OverlayNodeState _state;
@@ -498,6 +513,14 @@ public class OverlayInode : Inode
     public Inode? LowerInode => LowerDentry?.Inode;
     public Inode? UpperInode => UpperDentry?.Inode;
 
+    public override uint GetLinkCountForStat()
+    {
+        if (Type == InodeType.Directory)
+            return (uint)Math.Max(0, HasExplicitLinkCount ? LinkCount : ComputeMergedDirectoryLinkCount());
+
+        return SourceInode?.GetLinkCountForStat() ?? base.GetLinkCountForStat();
+    }
+
     private static InodeRefKind GetBackingRefKind(LinuxFile linuxFile)
     {
         return linuxFile.Kind == LinuxFile.ReferenceKind.MmapHold
@@ -516,7 +539,9 @@ public class OverlayInode : Inode
             return UpperInode;
         if (linuxFile != null && _openBackingByFile.TryGetValue(linuxFile, out var bound))
             return bound;
-        return LowerInode ?? GetAnyOpenBackingInode();
+        if (LowerInode != null)
+            return LowerInode;
+        return GetAnyOpenBackingInode();
     }
 
     private Inode? ResolvePagingSource(LinuxFile? linuxFile)
@@ -527,6 +552,13 @@ public class OverlayInode : Inode
     internal Inode? ResolveMmapSource(LinuxFile? linuxFile)
     {
         return ResolvePagingSource(linuxFile);
+    }
+
+    private int EnsureWritableBacking(LinuxFile? linuxFile)
+    {
+        if (UpperInode == null && LowerInode != null)
+            return CopyUp(linuxFile);
+        return 0;
     }
 
     private void BindFileBacking(LinuxFile linuxFile, Inode backing, string reason)
@@ -541,6 +573,7 @@ public class OverlayInode : Inode
 
         var refKind = GetBackingRefKind(linuxFile);
         backing.AcquireRef(refKind, reason);
+        VfsFileHolderTracking.Register(backing, linuxFile, reason);
         backing.Open(linuxFile);
         _openBackingByFile[linuxFile] = backing;
     }
@@ -551,6 +584,7 @@ public class OverlayInode : Inode
             return;
 
         backing.Release(linuxFile);
+        VfsFileHolderTracking.Unregister(backing, linuxFile);
         backing.ReleaseRef(GetBackingRefKind(linuxFile), reason);
     }
 
@@ -573,6 +607,13 @@ public class OverlayInode : Inode
             RebindFileBacking(linuxFile, backing, reason);
     }
 
+    private void RefreshOverlayLinkCountFromSource(string reason)
+    {
+        var refreshedLinkCount = ComputeOverlayLinkCount();
+        foreach (var alias in _state.SnapshotAliases())
+            alias.SetInitialLinkCount(refreshedLinkCount, reason);
+    }
+
     public int CopyUp(LinuxFile? linuxFile)
     {
         lock (_state.SyncRoot)
@@ -591,7 +632,7 @@ public class OverlayInode : Inode
         return 0;
     }
 
-    private int CopyUpToCurrentParent(string currentName, OverlayInode currentParent, LinuxFile? linuxFile)
+    private int CopyUpToCurrentParent(FsName currentName, OverlayInode currentParent, LinuxFile? linuxFile)
     {
         lock (_state.SyncRoot)
         {
@@ -611,14 +652,14 @@ public class OverlayInode : Inode
         }
     }
 
-    private int CopyUpToUpper(Dentry upperParent, string upperName, LinuxFile? linuxFile)
+    private int CopyUpToUpper(Dentry upperParent, FsName upperName, LinuxFile? linuxFile)
     {
         var osb = (OverlaySuperBlock)SuperBlock;
         var upperDentry = new Dentry(upperName, null, upperParent, osb.UpperSB);
 
         if (Type == InodeType.Directory)
         {
-            var existing = upperParent.Inode!.Lookup(upperName);
+            var existing = upperParent.Inode!.Lookup(upperName.Bytes);
             if (existing != null)
             {
                 _state.SetUpperDentry(existing);
@@ -641,7 +682,8 @@ public class OverlayInode : Inode
             case InodeType.Symlink:
                 if (lowerInode == null)
                     return -(int)Errno.ENOENT;
-                var readlinkRc = lowerInode.Readlink(out var linkTarget);
+                byte[]? linkTarget;
+                var readlinkRc = lowerInode.Readlink(out linkTarget);
                 if (readlinkRc < 0)
                     return readlinkRc;
                 copyPayloadRc = upperParent.Inode!.Symlink(upperDentry, linkTarget!, Uid, Gid);
@@ -656,7 +698,7 @@ public class OverlayInode : Inode
 
             default:
             {
-                var existing = upperParent.Inode!.Lookup(upperName);
+                var existing = upperParent.Inode!.Lookup(upperName.Bytes);
                 if (existing != null)
                 {
                     _state.SetUpperDentry(existing);
@@ -670,26 +712,40 @@ public class OverlayInode : Inode
 
                 if (lowerInode != null)
                 {
+                    LinuxFile? copyFile = null;
+                    if (linuxFile == null && LowerDentry != null)
+                    {
+                        copyFile = new LinuxFile(LowerDentry, FileFlags.O_RDONLY, null!);
+                        lowerInode.Open(copyFile);
+                    }
+
                     var buf = new byte[4096];
                     long pos = 0;
-                    while (true)
+                    try
                     {
-                        var n = lowerInode.ReadToHost(null, null!, buf, pos);
-                        if (n < 0)
+                        while (true)
                         {
-                            copyPayloadRc = n;
-                            break;
-                        }
+                            var n = lowerInode.ReadToHost(null, copyFile ?? linuxFile!, buf, pos);
+                            if (n < 0)
+                            {
+                                copyPayloadRc = n;
+                                break;
+                            }
 
-                        if (n == 0) break;
-                        var writeRc = upperDentry.Inode!.WriteFromHost(null, null!, buf.AsSpan(0, n), pos);
-                        if (writeRc != n)
-                        {
-                            copyPayloadRc = writeRc < 0 ? writeRc : -(int)Errno.EIO;
-                            break;
-                        }
+                            if (n == 0) break;
+                            var writeRc = upperDentry.Inode!.WriteFromHost(null, null!, buf.AsSpan(0, n), pos);
+                            if (writeRc != n)
+                            {
+                                copyPayloadRc = writeRc < 0 ? writeRc : -(int)Errno.EIO;
+                                break;
+                            }
 
-                        pos += n;
+                            pos += n;
+                        }
+                    }
+                    finally
+                    {
+                        copyFile?.Close();
                     }
                 }
 
@@ -699,9 +755,9 @@ public class OverlayInode : Inode
 
         if (copyPayloadRc < 0)
         {
-            _ = upperParent.Inode!.Unlink(upperName);
+            _ = upperParent.Inode!.Unlink(upperName.Bytes);
             Logging.CreateLogger<OverlayInode>()
-                .LogWarning("CopyUp failed for {Name}: rc={Result}", upperName, copyPayloadRc);
+                .LogWarning("CopyUp failed for {Name}: rc={Result}", upperName.ToDebugString(), copyPayloadRc);
             return copyPayloadRc;
         }
 
@@ -728,7 +784,10 @@ public class OverlayInode : Inode
         var osb = (OverlaySuperBlock)SuperBlock;
         var parentLower = lowerDentry.Parent;
 
-        if (parentLower == null || parentLower == lowerDentry || parentLower.Name == "/")
+        if (parentLower == null ||
+            parentLower == lowerDentry ||
+            parentLower.Name.IsEmpty ||
+            parentLower.Name == "/")
         {
             upperParent = osb.UpperSB.Root;
             return 0;
@@ -764,15 +823,16 @@ public class OverlayInode : Inode
         return 0;
     }
 
-    public override Dentry? Lookup(string name)
+    public override Dentry? Lookup(ReadOnlySpan<byte> name)
     {
-        if (name == "..") return null; // Handled by VFS
-        if (name == ".") return null; // Handled by VFS
+        if (name.SequenceEqual(".."u8)) return null; // Handled by VFS
+        if (name.SequenceEqual("."u8)) return null; // Handled by VFS
         var osb = (OverlaySuperBlock)SuperBlock;
         if (osb.WhiteoutCodec.IsInternalMarkerName(name)) return null;
 
         var dirKey = new InodeKey(Dev, Ino);
-        if (osb.HasWhiteout(dirKey, name) || osb.WhiteoutCodec.HasEncodedWhiteout(UpperInode, name)) return null;
+        if (osb.HasWhiteout(dirKey, name) || osb.WhiteoutCodec.HasEncodedWhiteout(UpperInode, name))
+            return null;
 
         // 1. Lookup in Upper
         var upperDentry = UpperInode?.Lookup(name);
@@ -797,11 +857,17 @@ public class OverlayInode : Inode
         if (upperDentry == null && lowerDentry == null) return null;
 
         // Create Overlay Inode
-        var state = _state.GetOrCreateChildState(name, lowerDentry != null ? [lowerDentry] : null, upperDentry);
+        var childName = FsName.FromBytes(name);
+        var state = _state.GetOrCreateChildState(childName, lowerDentry != null ? [lowerDentry] : null, upperDentry);
         var inode = new OverlayInode(SuperBlock, lowerDentry != null ? [lowerDentry] : null, upperDentry, state);
 
         var parentDentry = Dentries.Count > 0 ? Dentries[0] : null;
-        return new Dentry(name, inode, parentDentry, SuperBlock);
+        return new Dentry(childName, inode, parentDentry, SuperBlock);
+    }
+
+    public override Dentry? Lookup(string name)
+    {
+        return FsEncoding.TryEncodeUtf8(name, out var encoded) ? Lookup(encoded) : null;
     }
 
     public override int Create(Dentry dentry, int mode, int uid, int gid)
@@ -818,10 +884,10 @@ public class OverlayInode : Inode
         }
 
         var osb = (OverlaySuperBlock)SuperBlock;
-        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name))
+        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name.Bytes))
         {
-            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
         }
 
         // Delegate to Upper
@@ -851,10 +917,10 @@ public class OverlayInode : Inode
         }
 
         var osb = (OverlaySuperBlock)SuperBlock;
-        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name))
+        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name.Bytes))
         {
-            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
         }
 
         var upperDentry = new Dentry(dentry.Name, null, UpperDentry, ((OverlaySuperBlock)SuperBlock).UpperSB);
@@ -865,7 +931,8 @@ public class OverlayInode : Inode
         var childState = _state.GetOrCreateChildState(dentry.Name, null, upperDentry);
         var newOverlayInode = new OverlayInode(SuperBlock, null, upperDentry, childState);
         dentry.Instantiate(newOverlayInode);
-        NamespaceOps.OnDirectoryCreated(this, newOverlayInode, "OverlayInode.Mkdir");
+        newOverlayInode.RefreshOverlayLinkCountFromSource("OverlayInode.Mkdir.child-refresh");
+        RefreshOverlayLinkCountFromSource("OverlayInode.Mkdir.parent-refresh");
 
         return 0;
     }
@@ -938,7 +1005,7 @@ public class OverlayInode : Inode
         return -(int)Errno.ENOSYS;
     }
 
-    public override int Readlink(out string? target)
+    public override int Readlink(out byte[]? target)
     {
         if (UpperInode != null && UpperInode.Type == InodeType.Symlink)
             return UpperInode.Readlink(out target);
@@ -948,7 +1015,20 @@ public class OverlayInode : Inode
         return -(int)Errno.EINVAL;
     }
 
-    public override int Unlink(string name)
+    public override int Readlink(out string? target)
+    {
+        var rc = Readlink(out byte[]? rawTarget);
+        if (rc < 0 || rawTarget == null)
+        {
+            target = null;
+            return rc;
+        }
+
+        target = FsEncoding.DecodeUtf8Lossy(rawTarget);
+        return 0;
+    }
+
+    public override int Unlink(ReadOnlySpan<byte> name)
     {
         var overlayEntry = Lookup(name);
         if (overlayEntry == null)
@@ -980,18 +1060,31 @@ public class OverlayInode : Inode
             osb.WhiteoutCodec.TryCreateEncodedWhiteout(this, name);
         }
 
-        NamespaceOps.OnEntryRemoved(overlayEntry.Inode, "OverlayInode.Unlink");
+        if (overlayEntry.Inode is OverlayInode overlayChild)
+        {
+            overlayChild.RefreshOverlayLinkCountFromSource("OverlayInode.Unlink.child-refresh");
+            DetachRemovedChildState(overlayEntry.Name, overlayEntry);
+        }
+
+        foreach (var alias in Dentries)
+            alias.TryUncacheChild(name, "OverlayInode.Unlink.parent-drop-stale", out _);
+
         return 0;
     }
 
-    public override int Rmdir(string name)
+    public override int Unlink(string name)
+    {
+        return Unlink(FsEncoding.EncodeUtf8(name));
+    }
+
+    public override int Rmdir(ReadOnlySpan<byte> name)
     {
         var overlayEntry = Lookup(name);
         if (overlayEntry == null)
             return -(int)Errno.ENOENT;
         if (overlayEntry.Inode?.Type != InodeType.Directory)
             return -(int)Errno.ENOTDIR;
-        if (overlayEntry.Inode.GetEntries().Any(e => e.Name is not "." and not ".."))
+        if (overlayEntry.Inode.GetEntries().Any(e => !e.Name.IsDotOrDotDot))
             return -(int)Errno.ENOTEMPTY;
 
         var inUpper = UpperInode?.Lookup(name) != null;
@@ -1004,7 +1097,7 @@ public class OverlayInode : Inode
                 var cleanupRc = RemoveUpperOverlayInternalEntries(upperDir);
                 if (cleanupRc < 0)
                     return cleanupRc;
-                if (upperDirInode.GetEntries().Any(e => e.Name is not "." and not ".."))
+                if (upperDirInode.GetEntries().Any(e => !e.Name.IsDotOrDotDot))
                     return -(int)Errno.ENOTEMPTY;
             }
 
@@ -1023,14 +1116,32 @@ public class OverlayInode : Inode
             }
 
             if (UpperInode?.Lookup(name) is { } upperDir &&
-                upperDir.Inode?.GetEntries().Any(e => e.Name is not "." and not "..") == true)
+                upperDir.Inode?.GetEntries().Any(e => !e.Name.IsDotOrDotDot) == true)
                 return -(int)Errno.ENOTEMPTY;
             osb.AddWhiteout(new InodeKey(Dev, Ino), name);
             osb.WhiteoutCodec.TryCreateEncodedWhiteout(this, name);
         }
 
-        NamespaceOps.OnDirectoryRemoved(this, overlayEntry.Inode!, "OverlayInode.Rmdir");
+        RefreshOverlayLinkCountFromSource("OverlayInode.Rmdir.parent-refresh");
+        DetachRemovedChildState(overlayEntry.Name, overlayEntry);
+        foreach (var alias in Dentries)
+            alias.TryUncacheChild(name, "OverlayInode.Rmdir.parent-drop-stale", out _);
         return 0;
+    }
+
+    public override int Rmdir(string name)
+    {
+        return Rmdir(FsEncoding.EncodeUtf8(name));
+    }
+
+    private bool DetachRemovedChildState(FsName name, Dentry overlayEntry)
+    {
+        if (overlayEntry.Inode is not OverlayInode overlayChild)
+            return false;
+
+        // Removing the namespace mapping lets a later recreate of the same name
+        // get a fresh child state without retargeting still-open aliases.
+        return _state.TryRemoveChildState(name, overlayChild._state);
     }
 
     private int RemoveUpperOverlayInternalEntries(Dentry upperDir)
@@ -1039,7 +1150,7 @@ public class OverlayInode : Inode
         if (upperDirInode == null) return 0;
 
         var osb = (OverlaySuperBlock)SuperBlock;
-        foreach (var entry in upperDirInode.GetEntries().Where(e => e.Name is not "." and not "..").ToList())
+        foreach (var entry in upperDirInode.GetEntries().Where(e => !e.Name.IsDotOrDotDot).ToList())
         {
             var child = upperDirInode.Lookup(entry.Name);
             if (!osb.WhiteoutCodec.IsEncodedOpaqueEntry(entry) &&
@@ -1054,16 +1165,16 @@ public class OverlayInode : Inode
         return 0;
     }
 
-    public override int Rename(string oldName, Inode newParent, string newName)
+    public override int Rename(ReadOnlySpan<byte> oldName, Inode newParent, ReadOnlySpan<byte> newName)
     {
         if (newParent is not OverlayInode targetParent)
             return -(int)Errno.EXDEV;
-        if (string.Equals(oldName, ".", StringComparison.Ordinal) ||
-            string.Equals(oldName, "..", StringComparison.Ordinal) ||
-            string.Equals(newName, ".", StringComparison.Ordinal) ||
-            string.Equals(newName, "..", StringComparison.Ordinal))
+        if (oldName.SequenceEqual("."u8) ||
+            oldName.SequenceEqual(".."u8) ||
+            newName.SequenceEqual("."u8) ||
+            newName.SequenceEqual(".."u8))
             return -(int)Errno.EINVAL;
-        if (ReferenceEquals(this, targetParent) && string.Equals(oldName, newName, StringComparison.Ordinal))
+        if (ReferenceEquals(this, targetParent) && oldName.SequenceEqual(newName))
             return 0;
 
         var sourceEntry = Lookup(oldName);
@@ -1076,6 +1187,9 @@ public class OverlayInode : Inode
         if (targetEntry != null && ReferenceEquals(targetEntry.Inode, sourceEntry.Inode))
             return 0;
 
+        var oldNameFs = FsName.FromBytes(oldName);
+        var newNameFs = FsName.FromBytes(newName);
+
         if (targetEntry != null && targetEntry.Inode?.Type != InodeType.Directory &&
             sourceOverlay.Type == InodeType.Directory)
             return -(int)Errno.ENOTDIR;
@@ -1084,7 +1198,7 @@ public class OverlayInode : Inode
         {
             if (sourceOverlay.Type != InodeType.Directory)
                 return -(int)Errno.EISDIR;
-            if (targetEntry.Inode.GetEntries().Any(e => e.Name is not "." and not ".."))
+            if (targetEntry.Inode.GetEntries().Any(e => !e.Name.IsDotOrDotDot))
                 return -(int)Errno.ENOTEMPTY;
 
             // If target directory is logically empty but exists in upper (e.g. contains whiteouts),
@@ -1093,10 +1207,10 @@ public class OverlayInode : Inode
                 targetOverlay.UpperInode != null)
             {
                 // Clear all physical entries (whiteouts) in upper to allow rmdir
-                foreach (var e in targetOverlay.UpperInode.GetEntries().Where(e => e.Name is not "." and not "..")
+                foreach (var e in targetOverlay.UpperInode.GetEntries().Where(e => !e.Name.IsDotOrDotDot)
                              .ToList())
                 {
-                    var unlinkRc = targetOverlay.UpperInode.Unlink(e.Name);
+                    var unlinkRc = targetOverlay.UpperInode.Unlink(e.Name.Bytes);
                     if (unlinkRc < 0)
                         return unlinkRc;
                 }
@@ -1129,7 +1243,7 @@ public class OverlayInode : Inode
 
         if (sourceLowerOnly)
         {
-            var copyRc = sourceOverlay.CopyUpToCurrentParent(oldName, this, null);
+            var copyRc = sourceOverlay.CopyUpToCurrentParent(oldNameFs, this, null);
             if (copyRc < 0)
                 return copyRc;
         }
@@ -1156,10 +1270,10 @@ public class OverlayInode : Inode
         if (sourceOverlay.Type == InodeType.Directory && targetHasLowerDirectoryBacking && !sourceHasLowerBacking)
             osb.MarkOpaque(new InodeKey(sourceOverlay.Dev, sourceOverlay.Ino));
 
-        if (!ReferenceEquals(_state, targetParent._state) || !string.Equals(oldName, newName, StringComparison.Ordinal))
+        if (!ReferenceEquals(_state, targetParent._state) || !oldName.SequenceEqual(newName))
         {
-            _state.TryRemoveChildState(oldName, sourceOverlay._state);
-            targetParent._state.AttachChildState(newName, sourceOverlay._state, sourceOverlay.LowerDentries,
+            _state.TryRemoveChildState(oldNameFs, sourceOverlay._state);
+            targetParent._state.AttachChildState(newNameFs, sourceOverlay._state, sourceOverlay.LowerDentries,
                 sourceOverlay.UpperDentry);
         }
 
@@ -1168,13 +1282,25 @@ public class OverlayInode : Inode
         foreach (var alias in targetParent.Dentries)
             alias.TryUncacheChild(newName, "OverlayInode.Rename.new-parent.drop-stale", out _);
 
-        if (targetEntry?.Inode != null)
-            NamespaceOps.OnRenameOverwrite(sourceEntry.Inode, targetEntry.Inode,
-                "OverlayInode.Rename.overwrite-target");
-        if (sourceOverlay.Type == InodeType.Directory && !ReferenceEquals(this, targetParent))
-            NamespaceOps.OnDirectoryMovedAcrossParents(this, targetParent, "OverlayInode.Rename");
+        if (targetEntry?.Inode is OverlayInode overwrittenOverlay)
+            overwrittenOverlay.RefreshOverlayLinkCountFromSource("OverlayInode.Rename.overwrite-target");
+        if (sourceOverlay.Type == InodeType.Directory)
+        {
+            RefreshOverlayLinkCountFromSource("OverlayInode.Rename.old-parent-refresh");
+            if (!ReferenceEquals(this, targetParent))
+                targetParent.RefreshOverlayLinkCountFromSource("OverlayInode.Rename.new-parent-refresh");
+        }
+        else
+        {
+            sourceOverlay.RefreshOverlayLinkCountFromSource("OverlayInode.Rename.source-refresh");
+        }
 
         return 0;
+    }
+
+    public override int Rename(string oldName, Inode newParent, string newName)
+    {
+        return Rename(FsEncoding.EncodeUtf8(oldName), newParent, FsEncoding.EncodeUtf8(newName));
     }
 
     public override int Link(Dentry dentry, Inode oldInode)
@@ -1207,23 +1333,23 @@ public class OverlayInode : Inode
 
         var osb = (OverlaySuperBlock)SuperBlock;
         // A hidden lower entry may leave an upper whiteout occupying the target name.
-        osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-        osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+        osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+        osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
 
         var upperDentry = new Dentry(dentry.Name, null, UpperDentry, ((OverlaySuperBlock)SuperBlock).UpperSB);
         var linkRc = UpperInode.Link(upperDentry, oldOverlay.UpperInode);
         if (linkRc < 0)
             return linkRc;
-        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name))
+        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name.Bytes))
         {
-            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
         }
 
         var newOverlayInode = oldOverlay;
         newOverlayInode.InitializeOverlayLinkCount("OverlayInode.Link.copyup-source");
         dentry.Instantiate(newOverlayInode);
-        NamespaceOps.OnLinkAdded(oldOverlay, "OverlayInode.Link");
+        newOverlayInode.RefreshOverlayLinkCountFromSource("OverlayInode.Link.refresh");
 
         return 0;
     }
@@ -1251,10 +1377,10 @@ public class OverlayInode : Inode
         if (symlinkRc < 0)
             return symlinkRc;
         var osb = (OverlaySuperBlock)SuperBlock;
-        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name))
+        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name.Bytes))
         {
-            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
         }
 
         var childState = _state.GetOrCreateChildState(dentry.Name, null, upperDentry);
@@ -1285,10 +1411,10 @@ public class OverlayInode : Inode
             return mknodRc;
 
         var osb = (OverlaySuperBlock)SuperBlock;
-        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name))
+        if (!osb.WhiteoutCodec.IsInternalMarkerName(dentry.Name.Bytes))
         {
-            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name);
-            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name);
+            osb.WhiteoutCodec.ClearEncodedWhiteout(this, dentry.Name.Bytes);
+            osb.RemoveWhiteout(new InodeKey(Dev, Ino), dentry.Name.Bytes);
         }
 
         var childState = _state.GetOrCreateChildState(dentry.Name, null, upperDentry);
@@ -1299,17 +1425,19 @@ public class OverlayInode : Inode
 
     internal void InitializeOverlayLinkCount(string reason)
     {
+        SetInitialLinkCount(ComputeOverlayLinkCount(), reason);
+    }
+
+    private int ComputeOverlayLinkCount()
+    {
         if (Type == InodeType.Directory)
-        {
-            SetInitialLinkCount(ComputeMergedDirectoryLinkCount(), reason);
-            return;
-        }
+            return ComputeMergedDirectoryLinkCount();
 
         var source = SourceInode;
         var nlink = source != null
             ? checked((int)Math.Min(int.MaxValue, source.GetLinkCountForStat()))
             : 1;
-        SetInitialLinkCount(Math.Max(0, nlink), reason);
+        return Math.Max(0, nlink);
     }
 
     private int ComputeMergedDirectoryLinkCount()
@@ -1318,7 +1446,7 @@ public class OverlayInode : Inode
         var subdirCount = 0;
         foreach (var entry in entries)
         {
-            if (entry.Name is "." or "..") continue;
+            if (entry.Name.IsDotOrDotDot) continue;
             if (entry.Type == InodeType.Directory) subdirCount++;
         }
 
@@ -1368,7 +1496,15 @@ public class OverlayInode : Inode
 
     protected internal override int WriteSpan(LinuxFile linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
-        return WriteWithPageCache(linuxFile, buffer, offset, BackendWrite);
+        if (linuxFile == null) return -(int)Errno.EBADF;
+        var copyRc = EnsureWritableBacking(linuxFile);
+        if (copyRc < 0)
+            return copyRc;
+
+        var source = ResolveSourceForFile(linuxFile);
+        if (source == null)
+            return -(int)Errno.EROFS;
+        return source.WriteFromHost(null, linuxFile, buffer, offset);
     }
 
     public override int ReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
@@ -1398,11 +1534,8 @@ public class OverlayInode : Inode
         if (request.Length == 0) return 0;
         if (linuxFile == null) return -(int)Errno.EBADF;
 
-        if (UpperInode == null && LowerInode != null)
-        {
-            var res = CopyUp(linuxFile);
-            if (res < 0) return res;
-        }
+        var copyRc = EnsureWritableBacking(linuxFile);
+        if (copyRc < 0) return copyRc;
 
         var source = ResolveSourceForFile(linuxFile);
         if (source == null) return -(int)Errno.EROFS;
@@ -1421,6 +1554,49 @@ public class OverlayInode : Inode
         var source = UpperInode ?? LowerInode ?? GetAnyOpenBackingInode();
         if (source != null) return source.SetPageDirty(pageIndex);
         return 0;
+    }
+
+    public override bool TryAcquireMappedPageHandle(LinuxFile? linuxFile, long pageIndex, long absoluteFileOffset,
+        bool writable, out BackingPageHandle backingPageHandle)
+    {
+        if (writable)
+        {
+            var copyRc = EnsureWritableBacking(linuxFile);
+            if (copyRc < 0)
+            {
+                backingPageHandle = default;
+                return false;
+            }
+        }
+
+        var source = ResolveSourceForFile(linuxFile);
+        if (source == null)
+        {
+            backingPageHandle = default;
+            return false;
+        }
+
+        return source.TryAcquireMappedPageHandle(linuxFile, pageIndex, absoluteFileOffset, writable, out backingPageHandle);
+    }
+
+    public override bool TryFlushMappedPage(LinuxFile? linuxFile, long pageIndex)
+    {
+        var source = ResolveSourceForFile(linuxFile);
+        return source?.TryFlushMappedPage(linuxFile, pageIndex) == true;
+    }
+
+    internal override int SyncCachedPage(LinuxFile? linuxFile, AddressSpace mapping,
+        PageSyncRequest request)
+    {
+        var source = ResolveSourceForFile(linuxFile) as MappingBackedInode;
+        return source?.SyncCachedPage(linuxFile, mapping, request) ?? 0;
+    }
+
+    internal override int SyncCachedPages(LinuxFile? linuxFile, AddressSpace mapping,
+        WritePagesRequest request)
+    {
+        var source = ResolveSourceForFile(linuxFile) as MappingBackedInode;
+        return source?.SyncCachedPages(linuxFile, mapping, request) ?? 0;
     }
 
     public override void Open(LinuxFile linuxFile)
@@ -1466,7 +1642,7 @@ public class OverlayInode : Inode
     {
         var osb = (OverlaySuperBlock)SuperBlock;
         var dirKey = new InodeKey(Dev, Ino);
-        var entries = new Dictionary<string, DirectoryEntry>();
+        var entries = new FsNameMap<DirectoryEntry>();
         var dirOpaque = osb.IsOpaque(dirKey) || osb.WhiteoutCodec.IsEncodedOpaque(UpperInode);
 
         // Merge lower layers from bottom to top so higher lower layers override.
@@ -1476,33 +1652,40 @@ public class OverlayInode : Inode
                 var inode = LowerDentries[i].Inode;
                 if (inode == null) continue;
                 foreach (var e in inode.GetEntries())
-                    entries[e.Name] = e;
+                    entries.Set(e.Name, e);
             }
 
         if (UpperInode != null)
             foreach (var e in UpperInode.GetEntries())
             {
-                if (e.Name is "." or "..")
+                if (e.Name.IsDotOrDotDot)
                 {
-                    entries[e.Name] = e;
+                    entries.Set(e.Name, e);
                     continue;
                 }
 
-                var child = UpperInode.Lookup(e.Name);
                 if (osb.WhiteoutCodec.IsEncodedOpaqueEntry(e))
                 {
                     osb.MarkOpaque(dirKey);
                     continue;
                 }
 
-                if (osb.WhiteoutCodec.TryDecodeEncodedWhiteout(e, child?.Inode, out var targetName))
+                if (osb.WhiteoutCodec.TryDecodeEncodedWhiteout(e, null, out var targetName))
                 {
-                    osb.AddWhiteout(dirKey, targetName);
+                    osb.AddWhiteout(dirKey, targetName.Bytes);
                     entries.Remove(targetName);
                     continue;
                 }
 
-                entries[e.Name] = e;
+                var child = UpperInode.Lookup(e.Name);
+                if (osb.WhiteoutCodec.TryDecodeEncodedWhiteout(e, child?.Inode, out targetName))
+                {
+                    osb.AddWhiteout(dirKey, targetName.Bytes);
+                    entries.Remove(targetName);
+                    continue;
+                }
+
+                entries.Set(e.Name, e);
             }
 
         foreach (var whiteout in osb.GetWhiteouts(dirKey))
@@ -1511,7 +1694,7 @@ public class OverlayInode : Inode
         return [.. entries.Values];
     }
 
-    private Dentry? LookupInAnyLower(string name)
+    private Dentry? LookupInAnyLower(ReadOnlySpan<byte> name)
     {
         foreach (var lower in LowerDentries)
         {
@@ -1520,6 +1703,11 @@ public class OverlayInode : Inode
         }
 
         return null;
+    }
+
+    private Dentry? LookupInAnyLower(string name)
+    {
+        return LookupInAnyLower(FsEncoding.EncodeUtf8(name));
     }
 
     private int BackendRead(LinuxFile? linuxFile, Span<byte> buffer, long offset)
@@ -1532,11 +1720,8 @@ public class OverlayInode : Inode
     private int BackendWrite(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
         if (linuxFile == null) return -(int)Errno.EBADF;
-        if (UpperInode == null && LowerInode != null)
-        {
-            var res = CopyUp(linuxFile);
-            if (res < 0) return res;
-        }
+        var copyRc = EnsureWritableBacking(linuxFile);
+        if (copyRc < 0) return copyRc;
 
         var source = ResolveSourceForFile(linuxFile);
         if (source == null) return -(int)Errno.EROFS;
@@ -1546,24 +1731,24 @@ public class OverlayInode : Inode
 
 public interface IOverlayWhiteoutCodec
 {
-    bool IsInternalMarkerName(string name);
-    bool HasEncodedWhiteout(Inode? upperDir, string name);
+    bool IsInternalMarkerName(ReadOnlySpan<byte> name);
+    bool HasEncodedWhiteout(Inode? upperDir, ReadOnlySpan<byte> name);
     bool IsEncodedOpaque(Inode? upperDir);
     bool IsEncodedOpaqueEntry(DirectoryEntry entry);
-    bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out string targetName);
+    bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out FsName targetName);
     bool IsWhiteoutInode(Inode? inode);
-    bool TryCreateEncodedWhiteout(OverlayInode dir, string name);
-    void ClearEncodedWhiteout(OverlayInode dir, string name);
+    bool TryCreateEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name);
+    void ClearEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name);
 }
 
 public sealed class LogicalWhiteoutCodec : IOverlayWhiteoutCodec
 {
-    public bool IsInternalMarkerName(string name)
+    public bool IsInternalMarkerName(ReadOnlySpan<byte> name)
     {
         return false;
     }
 
-    public bool HasEncodedWhiteout(Inode? upperDir, string name)
+    public bool HasEncodedWhiteout(Inode? upperDir, ReadOnlySpan<byte> name)
     {
         return false;
     }
@@ -1578,9 +1763,9 @@ public sealed class LogicalWhiteoutCodec : IOverlayWhiteoutCodec
         return false;
     }
 
-    public bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out string targetName)
+    public bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out FsName targetName)
     {
-        targetName = string.Empty;
+        targetName = FsName.Empty;
         return false;
     }
 
@@ -1589,29 +1774,36 @@ public sealed class LogicalWhiteoutCodec : IOverlayWhiteoutCodec
         return false;
     }
 
-    public bool TryCreateEncodedWhiteout(OverlayInode dir, string name)
+    public bool TryCreateEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name)
     {
         return false;
     }
 
-    public void ClearEncodedWhiteout(OverlayInode dir, string name)
+    public void ClearEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name)
     {
     }
 }
 
 public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
 {
-    private const string OpaqueMarker = ".wh..wh..opq";
+    private const int MaxStackEncodedWhiteoutBytes = 320;
+    private static readonly byte[] OpaqueMarkerBytes = ".wh..wh..opq"u8.ToArray();
+    private static readonly byte[] WhiteoutPrefixBytes = ".wh."u8.ToArray();
 
-    public bool IsInternalMarkerName(string name)
+    public bool IsInternalMarkerName(ReadOnlySpan<byte> name)
     {
-        return name == OpaqueMarker || name.StartsWith(".wh.", StringComparison.Ordinal);
+        return name.SequenceEqual(OpaqueMarkerBytes) || name.StartsWith(WhiteoutPrefixBytes);
     }
 
-    public bool HasEncodedWhiteout(Inode? upperDir, string name)
+    public bool HasEncodedWhiteout(Inode? upperDir, ReadOnlySpan<byte> name)
     {
         if (upperDir == null) return false;
-        if (upperDir.Lookup($".wh.{name}") != null) return true;
+        var encodedNameLength = WhiteoutPrefixBytes.Length + name.Length;
+        Span<byte> encodedName = encodedNameLength <= MaxStackEncodedWhiteoutBytes
+            ? stackalloc byte[encodedNameLength]
+            : new byte[encodedNameLength];
+        WriteEncodedWhiteoutName(name, encodedName);
+        if (upperDir.Lookup(encodedName) != null) return true;
         var sameName = upperDir.Lookup(name);
         return IsWhiteoutInode(sameName?.Inode);
     }
@@ -1619,20 +1811,27 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
     public bool IsEncodedOpaque(Inode? upperDir)
     {
         if (upperDir == null) return false;
-        return upperDir.Lookup(OpaqueMarker) != null;
+        return upperDir.Lookup(OpaqueMarkerBytes) != null;
     }
 
     public bool IsEncodedOpaqueEntry(DirectoryEntry entry)
     {
-        return entry.Name == OpaqueMarker;
+        return entry.Name.Bytes.SequenceEqual(OpaqueMarkerBytes);
     }
 
-    public bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out string targetName)
+    public bool TryDecodeEncodedWhiteout(DirectoryEntry entry, Inode? inode, out FsName targetName)
     {
-        if (entry.Name.StartsWith(".wh.", StringComparison.Ordinal) && entry.Name != OpaqueMarker)
+        if (entry.Name.Bytes.StartsWith(WhiteoutPrefixBytes) && !entry.Name.Bytes.SequenceEqual(OpaqueMarkerBytes))
         {
-            targetName = entry.Name[4..];
-            return !string.IsNullOrEmpty(targetName);
+            var suffix = entry.Name.Bytes[WhiteoutPrefixBytes.Length..];
+            if (suffix.IsEmpty)
+            {
+                targetName = FsName.Empty;
+                return false;
+            }
+
+            targetName = FsName.FromBytes(suffix);
+            return true;
         }
 
         if (IsWhiteoutInode(inode))
@@ -1641,7 +1840,7 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
             return true;
         }
 
-        targetName = string.Empty;
+        targetName = FsName.Empty;
         return false;
     }
 
@@ -1650,7 +1849,7 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
         return inode != null && inode.Type == InodeType.CharDev && inode.Rdev == 0;
     }
 
-    public bool TryCreateEncodedWhiteout(OverlayInode dir, string name)
+    public bool TryCreateEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name)
     {
         if (dir.UpperInode == null || dir.UpperDentry == null) return false;
         if (dir.UpperInode is not TmpfsInode && dir.UpperInode is not HostInode && dir.UpperInode is not SilkInode)
@@ -1658,8 +1857,10 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
         if (dir.UpperDentry == null) return false;
         if (dir.UpperInode.Lookup(name) != null) return false;
 
-        var encodedName = dir.UpperInode is SilkInode ? $".wh.{name}" : name;
-        if (dir.UpperInode.Lookup(encodedName) != null) return false;
+        var encodedName = dir.UpperInode is SilkInode
+            ? FsName.FromOwnedBytes(BuildEncodedWhiteoutName(name))
+            : FsName.FromBytes(name);
+        if (dir.UpperInode.Lookup(encodedName.Bytes) != null) return false;
 
         var dentry = new Dentry(encodedName, null, dir.UpperDentry, dir.UpperDentry.SuperBlock);
         dir.UpperInode.Mknod(dentry, 0x1B6, 0, 0, InodeType.CharDev, 0); // char 0/0
@@ -1667,7 +1868,7 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
         return true;
     }
 
-    public void ClearEncodedWhiteout(OverlayInode dir, string name)
+    public void ClearEncodedWhiteout(OverlayInode dir, ReadOnlySpan<byte> name)
     {
         if (dir.UpperInode == null) return;
         var existing = dir.UpperInode.Lookup(name);
@@ -1677,8 +1878,26 @@ public sealed class HybridWhiteoutCodec : IOverlayWhiteoutCodec
             return;
         }
 
-        var encoded = dir.UpperInode.Lookup($".wh.{name}");
+        var encodedNameLength = WhiteoutPrefixBytes.Length + name.Length;
+        Span<byte> encodedName = encodedNameLength <= MaxStackEncodedWhiteoutBytes
+            ? stackalloc byte[encodedNameLength]
+            : new byte[encodedNameLength];
+        WriteEncodedWhiteoutName(name, encodedName);
+        var encoded = dir.UpperInode.Lookup(encodedName);
         if (encoded != null)
-            dir.UpperInode.Unlink($".wh.{name}");
+            dir.UpperInode.Unlink(encodedName);
+    }
+
+    private static byte[] BuildEncodedWhiteoutName(ReadOnlySpan<byte> name)
+    {
+        var encoded = new byte[WhiteoutPrefixBytes.Length + name.Length];
+        WriteEncodedWhiteoutName(name, encoded);
+        return encoded;
+    }
+
+    private static void WriteEncodedWhiteoutName(ReadOnlySpan<byte> name, Span<byte> destination)
+    {
+        WhiteoutPrefixBytes.CopyTo(destination);
+        name.CopyTo(destination[WhiteoutPrefixBytes.Length..]);
     }
 }

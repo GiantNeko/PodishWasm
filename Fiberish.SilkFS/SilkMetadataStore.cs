@@ -1,6 +1,5 @@
-using System.Data;
-using Microsoft.Data.Sqlite;
 using SQLitePCL;
+using System.Text;
 
 namespace Fiberish.SilkFS;
 
@@ -30,346 +29,450 @@ public readonly record struct SilkInodeRecord(
 
 public readonly record struct SilkDentryRecord(
     long ParentIno,
-    string Name,
+    byte[] Name,
     long Ino);
+
+public readonly record struct SilkXAttrRecord(
+    byte[] Key,
+    byte[] Value);
 
 public sealed class SilkMetadataStore
 {
     public const long RootInode = 1;
-    public const string OpaqueMarkerName = ".wh..wh..opq";
+    public const int CurrentSchemaVersion = 3;
+    public static ReadOnlySpan<byte> OpaqueMarkerNameBytes => ".wh..wh..opq"u8;
 
+    private static readonly byte[] SchemaVersionUtf8 = "3"u8.ToArray();
     private static int _sqliteInit;
-    private readonly string _connectionString;
-    private readonly Lock _readLock = new();
-    private SqliteCommand? _listDentriesByParentCmd;
-    private SqliteCommand? _lookupDentryCmd;
-    private SqliteConnection? _readConnection;
+    private readonly string _dbPath;
 
     public SilkMetadataStore(string dbPath)
     {
         EnsureSqliteProviderInitialized();
-        _connectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = dbPath,
-            Mode = SqliteOpenMode.ReadWriteCreate
-        }.ToString();
+        _dbPath = dbPath;
     }
 
-    public void ExecuteTransaction(Action<SilkMetadataTransaction> action)
+    public SilkMetadataSession OpenSession()
     {
-        ArgumentNullException.ThrowIfNull(action);
-        using var conn = OpenConnection();
-        using var tx = conn.BeginTransaction();
-        action(new SilkMetadataTransaction(conn, tx));
-        tx.Commit();
+        return new SilkMetadataSession(this, OpenConnection());
     }
 
     public void Initialize()
     {
         using var conn = OpenConnection();
-        using (var pragma = conn.CreateCommand())
-        {
-            pragma.CommandText = "PRAGMA journal_mode=WAL;";
-            pragma.ExecuteNonQuery();
-        }
-
-        using (var pragma = conn.CreateCommand())
-        {
-            pragma.CommandText = "PRAGMA foreign_keys=ON;";
-            pragma.ExecuteNonQuery();
-        }
-
+        conn.ExecuteNonQuery(SilkMetadataSql.PragmaJournalModeWal);
         using var tx = conn.BeginTransaction();
 
-        Exec(conn, tx, """
-                       CREATE TABLE IF NOT EXISTS meta (
-                         k TEXT PRIMARY KEY,
-                         v TEXT NOT NULL
-                       );
-                       """);
-        Exec(conn, tx, """
-                       CREATE TABLE IF NOT EXISTS inodes (
-                         ino INTEGER PRIMARY KEY AUTOINCREMENT,
-                         kind INTEGER NOT NULL,
-                         mode INTEGER NOT NULL,
-                         uid INTEGER NOT NULL,
-                         gid INTEGER NOT NULL,
-                         nlink INTEGER NOT NULL,
-                         rdev INTEGER NOT NULL,
-                         size INTEGER NOT NULL,
-                         atime_ns INTEGER NOT NULL,
-                         mtime_ns INTEGER NOT NULL,
-                         ctime_ns INTEGER NOT NULL
-                       );
-                       """);
-        Exec(conn, tx, """
-                       CREATE TABLE IF NOT EXISTS dentries (
-                         parent_ino INTEGER NOT NULL,
-                         name TEXT NOT NULL,
-                         ino INTEGER NOT NULL,
-                         PRIMARY KEY (parent_ino, name),
-                         FOREIGN KEY (ino) REFERENCES inodes(ino) ON DELETE CASCADE
-                       );
-                       """);
-        Exec(conn, tx, """
-                       CREATE TABLE IF NOT EXISTS xattrs (
-                         ino INTEGER NOT NULL,
-                         key TEXT NOT NULL,
-                         value BLOB NOT NULL,
-                         PRIMARY KEY (ino, key),
-                         FOREIGN KEY (ino) REFERENCES inodes(ino) ON DELETE CASCADE
-                       );
-                       """);
-        Exec(conn, tx, """
-                       CREATE TABLE IF NOT EXISTS whiteouts (
-                         parent_ino INTEGER NOT NULL,
-                         name TEXT NOT NULL,
-                         opaque INTEGER NOT NULL DEFAULT 0,
-                         PRIMARY KEY (parent_ino, name)
-                       );
-                       """);
-        Exec(conn, tx, "DROP TABLE IF EXISTS inode_objects;");
-        Exec(conn, tx, "DROP TABLE IF EXISTS objects;");
-        Exec(conn, tx, """
-                       INSERT INTO meta(k, v) VALUES ('schema_version', '2')
-                       ON CONFLICT(k) DO UPDATE SET v = excluded.v;
-                       """);
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateMetaTable);
+        var schemaVersion = TryReadSchemaVersion(conn);
+        if (schemaVersion != null && schemaVersion != CurrentSchemaVersion)
+            throw new InvalidOperationException(
+                $"SilkFS metadata schema v{schemaVersion} is unsupported; expected v{CurrentSchemaVersion}. Rebuild or migrate the repo.");
 
-        var rootExists = ScalarLong(conn, tx, "SELECT COUNT(1) FROM inodes WHERE ino = 1;");
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateInodesTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateDentriesTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateXAttrsTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateWhiteoutsTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.DropInodeObjectsTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.DropObjectsTable);
+        if (schemaVersion == null)
+        {
+            using var setSchema = conn.Prepare(SilkMetadataSql.UpsertSchemaVersion, persistent: false);
+            setSchema.BindBlob(1, SchemaVersionUtf8);
+            setSchema.ExecuteNonQuery();
+        }
+
+        var rootExists = conn.ExecuteScalarInt64(SilkMetadataSql.CountRootInode);
         if (rootExists == 0)
         {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText =
-                "INSERT INTO inodes(ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns) VALUES (1, @kind, @mode, 0, 0, 2, 0, 0, @now, @now, @now);";
-            cmd.Parameters.AddWithValue("@kind", (int)SilkInodeKind.Directory);
-            cmd.Parameters.AddWithValue("@mode", 0x1FF);
-            cmd.Parameters.AddWithValue("@now", now);
+            var now = GetUnixTimeNanoseconds();
+            using var cmd = conn.Prepare(SilkMetadataSql.InsertRootInode, persistent: false);
+            cmd.BindInt64(1, now);
             cmd.ExecuteNonQuery();
         }
 
         tx.Commit();
     }
 
+    internal SilkSqliteConnection OpenConnection()
+    {
+        return new SilkSqliteConnection(_dbPath);
+    }
+
+    private static int? TryReadSchemaVersion(SilkSqliteConnection conn)
+    {
+        if (!conn.TableExists("meta"))
+            return null;
+
+        using var stmt = conn.Prepare(SilkMetadataSql.GetSchemaVersion, persistent: false);
+        if (!stmt.Step())
+            return null;
+
+        var rawVersion = stmt.ColumnBlobToArray(0);
+        stmt.Reset();
+        if (rawVersion.Length == 0)
+            return null;
+        if (!int.TryParse(System.Text.Encoding.ASCII.GetString(rawVersion), out var schemaVersion))
+            throw new InvalidOperationException("SilkFS metadata schema version is invalid.");
+
+        return schemaVersion;
+    }
+
+    private static void EnsureSqliteProviderInitialized()
+    {
+        if (Volatile.Read(ref _sqliteInit) == 2)
+            return;
+
+        if (Interlocked.CompareExchange(ref _sqliteInit, 1, 0) == 0)
+        {
+            try
+            {
+                raw.SetProvider(new SQLite3Provider_sqlite3());
+                Volatile.Write(ref _sqliteInit, 2);
+            }
+            catch
+            {
+                Volatile.Write(ref _sqliteInit, 0);
+                throw;
+            }
+
+            return;
+        }
+
+        var spinner = new SpinWait();
+        while (Volatile.Read(ref _sqliteInit) != 2)
+            spinner.SpinOnce();
+    }
+
+    internal static long GetUnixTimeNanoseconds()
+    {
+        return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
+    }
+
+    public sealed class SilkMetadataTransaction : IDisposable
+    {
+        private readonly SilkMetadataSession _session;
+        private bool _disposed;
+
+        internal SilkMetadataTransaction(SilkMetadataSession session)
+        {
+            _session = session;
+        }
+
+        public void UpsertInode(long ino, SilkInodeKind kind, int mode, int uid, int gid, int nlink = 1, uint rdev = 0,
+            long size = 0, long? atimeNs = null, long? mtimeNs = null, long? ctimeNs = null)
+        {
+            var now = SilkMetadataStore.GetUnixTimeNanoseconds();
+            var effectiveAtime = atimeNs ?? now;
+            var effectiveMtime = mtimeNs ?? now;
+            var effectiveCtime = ctimeNs ?? now;
+            var cmd = _session.GetUpsertInodeCommand();
+            cmd.BindInt64(1, ino);
+            cmd.BindInt32(2, (int)kind);
+            cmd.BindInt32(3, mode);
+            cmd.BindInt32(4, uid);
+            cmd.BindInt32(5, gid);
+            cmd.BindInt32(6, nlink);
+            cmd.BindInt64(7, rdev);
+            cmd.BindInt64(8, size);
+            cmd.BindInt64(9, effectiveAtime);
+            cmd.BindInt64(10, effectiveMtime);
+            cmd.BindInt64(11, effectiveCtime);
+            ExecuteNonQuery(cmd);
+        }
+
+        public void UpsertDentry(long parentIno, ReadOnlySpan<byte> name, long ino)
+        {
+            var cmd = _session.GetUpsertDentryCommand();
+            cmd.BindInt64(1, parentIno);
+            cmd.BindBlob(2, name);
+            cmd.BindInt64(3, ino);
+            ExecuteNonQuery(cmd);
+        }
+
+        public void RemoveDentry(long parentIno, ReadOnlySpan<byte> name)
+        {
+            var cmd = _session.GetRemoveDentryCommand();
+            cmd.BindInt64(1, parentIno);
+            cmd.BindBlob(2, name);
+            ExecuteNonQuery(cmd);
+        }
+
+        public void MarkWhiteout(long parentIno, ReadOnlySpan<byte> name)
+        {
+            var cmd = _session.GetMarkWhiteoutCommand();
+            cmd.BindInt64(1, parentIno);
+            cmd.BindBlob(2, name);
+            ExecuteNonQuery(cmd);
+        }
+
+        public void ClearWhiteout(long parentIno, ReadOnlySpan<byte> name)
+        {
+            var cmd = _session.GetClearWhiteoutCommand();
+            cmd.BindInt64(1, parentIno);
+            cmd.BindBlob(2, name);
+            ExecuteNonQuery(cmd);
+        }
+
+        public void MarkOpaque(long parentIno)
+        {
+            var cmd = _session.GetMarkOpaqueCommand();
+            cmd.BindInt64(1, parentIno);
+            ExecuteNonQuery(cmd);
+        }
+
+        private static void ExecuteNonQuery(SilkSqliteStatement cmd)
+        {
+            cmd.ExecuteNonQuery();
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+        }
+    }
+}
+
+public sealed class SilkMetadataSession : IDisposable
+{
+    private readonly SilkSqliteConnection _conn;
+    private SilkSqliteStatement? _clearOpaqueCmd;
+    private SilkSqliteStatement? _clearWhiteoutCmd;
+    private SilkSqliteStatement? _createInodeCmd;
+    private SilkSqliteStatement? _deleteInodeCmd;
+    private SilkSqliteStatement? _getInodeCmd;
+    private SilkSqliteStatement? _getXAttrCmd;
+    private SilkSqliteStatement? _hasWhiteoutCmd;
+    private SilkSqliteStatement? _inodeExistsCmd;
+    private SilkSqliteStatement? _isOpaqueCmd;
+    private SilkSqliteStatement? _listDentriesByParentCmd;
+    private SilkSqliteStatement? _listDentriesCmd;
+    private SilkSqliteStatement? _listInodesCmd;
+    private SilkSqliteStatement? _listOrphanInodesCmd;
+    private SilkSqliteStatement? _listXAttrsCmd;
+    private SilkSqliteStatement? _lookupDentryCmd;
+    private SilkSqliteStatement? _markOpaqueCmd;
+    private SilkSqliteStatement? _markWhiteoutCmd;
+    private SilkSqliteStatement? _removeXAttrCmd;
+    private SilkSqliteStatement? _removeDentryCmd;
+    private SilkSqliteStatement? _setXAttrCmd;
+    private SilkSqliteStatement? _upsertDentryCmd;
+    private SilkSqliteStatement? _upsertInodeCmd;
+    private bool _disposed;
+
+    internal SilkMetadataSession(SilkMetadataStore store, SilkSqliteConnection connection)
+    {
+        Store = store;
+        _conn = connection;
+    }
+
+    public SilkMetadataStore Store { get; }
+
     public long CreateInode(SilkInodeKind kind, int mode, int uid = 0, int gid = 0, uint rdev = 0)
     {
-        using var conn = OpenConnection();
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText =
-            "INSERT INTO inodes(kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns) VALUES (@kind, @mode, @uid, @gid, 1, @rdev, 0, @now, @now, @now); SELECT last_insert_rowid();";
-        cmd.Parameters.AddWithValue("@kind", (int)kind);
-        cmd.Parameters.AddWithValue("@mode", mode);
-        cmd.Parameters.AddWithValue("@uid", uid);
-        cmd.Parameters.AddWithValue("@gid", gid);
-        cmd.Parameters.AddWithValue("@rdev", (long)rdev);
-        cmd.Parameters.AddWithValue("@now", now);
-        return Convert.ToInt64(cmd.ExecuteScalar());
+        var now = SilkMetadataStore.GetUnixTimeNanoseconds();
+        _createInodeCmd ??= PrepareCommand(SilkMetadataSql.CreateInode);
+        _createInodeCmd.BindInt32(1, (int)kind);
+        _createInodeCmd.BindInt32(2, mode);
+        _createInodeCmd.BindInt32(3, uid);
+        _createInodeCmd.BindInt32(4, gid);
+        _createInodeCmd.BindInt64(5, rdev);
+        _createInodeCmd.BindInt64(6, now);
+        _createInodeCmd.ExecuteNonQuery();
+        return _conn.LastInsertRowId;
+    }
+
+    public void ExecuteTransaction(Action<SilkMetadataStore.SilkMetadataTransaction> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        using var tx = _conn.BeginTransaction();
+        using var metadataTx = new SilkMetadataStore.SilkMetadataTransaction(this);
+        action(metadataTx);
+        tx.Commit();
+    }
+
+    public bool InodeExists(long ino)
+    {
+        _inodeExistsCmd ??= PrepareCommand(SilkMetadataSql.InodeExists);
+        _inodeExistsCmd.BindInt64(1, ino);
+        return _inodeExistsCmd.ExecuteScalarInt64() > 0;
+    }
+
+    public SilkInodeRecord? GetInode(long ino)
+    {
+        _getInodeCmd ??= PrepareCommand(SilkMetadataSql.GetInode);
+        _getInodeCmd.BindInt64(1, ino);
+        try
+        {
+            if (!_getInodeCmd.Step())
+                return null;
+            return ReadInode(_getInodeCmd);
+        }
+        finally
+        {
+            _getInodeCmd.Reset();
+        }
+    }
+
+    public List<SilkInodeRecord> ListInodes()
+    {
+        _listInodesCmd ??= PrepareCommand(SilkMetadataSql.ListInodes);
+        try
+        {
+            var result = new List<SilkInodeRecord>();
+            while (_listInodesCmd.Step())
+                result.Add(ReadInode(_listInodesCmd));
+            return result;
+        }
+        finally
+        {
+            _listInodesCmd.Reset();
+        }
+    }
+
+    public List<long> ListOrphanInodes()
+    {
+        _listOrphanInodesCmd ??= PrepareCommand(SilkMetadataSql.ListOrphanInodes);
+        try
+        {
+            var result = new List<long>();
+            while (_listOrphanInodesCmd.Step())
+                result.Add(_listOrphanInodesCmd.ColumnInt64(0));
+            return result;
+        }
+        finally
+        {
+            _listOrphanInodesCmd.Reset();
+        }
     }
 
     public void UpsertInode(long ino, SilkInodeKind kind, int mode, int uid, int gid, int nlink = 1, uint rdev = 0,
         long size = 0, long? atimeNs = null, long? mtimeNs = null, long? ctimeNs = null)
     {
-        ExecuteTransaction(tx =>
-            tx.UpsertInode(ino, kind, mode, uid, gid, nlink, rdev, size, atimeNs, mtimeNs, ctimeNs));
+        ExecuteTransaction(tx => tx.UpsertInode(ino, kind, mode, uid, gid, nlink, rdev, size, atimeNs, mtimeNs, ctimeNs));
     }
 
-    public bool InodeExists(long ino)
+    public void UpsertDentry(long parentIno, ReadOnlySpan<byte> name, long ino)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(1) FROM inodes WHERE ino = @ino;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+        var ownedName = name.ToArray();
+        ExecuteTransaction(tx => tx.UpsertDentry(parentIno, ownedName, ino));
     }
 
-    public SilkInodeRecord? GetInode(long ino)
+    public long? LookupDentry(long parentIno, ReadOnlySpan<byte> name)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText =
-            "SELECT ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns FROM inodes WHERE ino = @ino;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        using var reader = cmd.ExecuteReader();
-        if (!reader.Read()) return null;
-        return new SilkInodeRecord(
-            reader.GetInt64(0),
-            (SilkInodeKind)reader.GetInt32(1),
-            reader.GetInt32(2),
-            reader.GetInt32(3),
-            reader.GetInt32(4),
-            reader.GetInt64(5),
-            reader.GetInt64(6),
-            reader.GetInt64(7),
-            reader.GetInt64(8),
-            reader.GetInt64(9),
-            reader.GetInt64(10));
-    }
-
-    public List<SilkInodeRecord> ListInodes()
-    {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText =
-            "SELECT ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns FROM inodes ORDER BY ino ASC;";
-        using var reader = cmd.ExecuteReader();
-        var result = new List<SilkInodeRecord>();
-        while (reader.Read())
-            result.Add(new SilkInodeRecord(
-                reader.GetInt64(0),
-                (SilkInodeKind)reader.GetInt32(1),
-                reader.GetInt32(2),
-                reader.GetInt32(3),
-                reader.GetInt32(4),
-                reader.GetInt64(5),
-                reader.GetInt64(6),
-                reader.GetInt64(7),
-                reader.GetInt64(8),
-                reader.GetInt64(9),
-                reader.GetInt64(10)));
-
-        return result;
-    }
-
-    public List<long> ListOrphanInodes()
-    {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT ino FROM inodes WHERE ino <> @root AND nlink <= 0 ORDER BY ino ASC;";
-        cmd.Parameters.AddWithValue("@root", RootInode);
-        using var reader = cmd.ExecuteReader();
-        var result = new List<long>();
-        while (reader.Read())
-            result.Add(reader.GetInt64(0));
-        return result;
-    }
-
-    public void UpsertDentry(long parentIno, string name, long ino)
-    {
-        ExecuteTransaction(tx => tx.UpsertDentry(parentIno, name, ino));
-    }
-
-    public long? LookupDentry(long parentIno, string name)
-    {
-        lock (_readLock)
+        _lookupDentryCmd ??= PrepareCommand(SilkMetadataSql.LookupDentry);
+        _lookupDentryCmd.BindInt64(1, parentIno);
+        _lookupDentryCmd.BindBlob(2, name);
+        try
         {
-            var cmd = GetLookupDentryCommandLocked();
-            cmd.Parameters["@p"].Value = parentIno;
-            cmd.Parameters["@n"].Value = name;
-            var value = cmd.ExecuteScalar();
-            return value == null || value is DBNull ? null : Convert.ToInt64(value);
+            return _lookupDentryCmd.Step() ? _lookupDentryCmd.ColumnInt64(0) : null;
+        }
+        finally
+        {
+            _lookupDentryCmd.Reset();
         }
     }
 
     public List<SilkDentryRecord> ListDentries()
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT parent_ino, name, ino FROM dentries ORDER BY parent_ino ASC, name ASC;";
-        using var reader = cmd.ExecuteReader();
-        var result = new List<SilkDentryRecord>();
-        while (reader.Read())
-            result.Add(new SilkDentryRecord(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2)));
-        return result;
+        _listDentriesCmd ??= PrepareCommand(SilkMetadataSql.ListDentries);
+        return ReadDentries(_listDentriesCmd);
     }
 
     public List<SilkDentryRecord> ListDentriesByParent(long parentIno)
     {
-        lock (_readLock)
-        {
-            var cmd = GetListDentriesByParentCommandLocked();
-            cmd.Parameters["@p"].Value = parentIno;
-            using var reader = cmd.ExecuteReader();
-            var result = new List<SilkDentryRecord>();
-            while (reader.Read())
-                result.Add(new SilkDentryRecord(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2)));
-            return result;
-        }
+        _listDentriesByParentCmd ??= PrepareCommand(SilkMetadataSql.ListDentriesByParent);
+        _listDentriesByParentCmd.BindInt64(1, parentIno);
+        return ReadDentries(_listDentriesByParentCmd);
     }
 
-    public void RemoveDentry(long parentIno, string name)
+    public void RemoveDentry(long parentIno, ReadOnlySpan<byte> name)
     {
-        ExecuteTransaction(tx => tx.RemoveDentry(parentIno, name));
+        var ownedName = name.ToArray();
+        ExecuteTransaction(tx => tx.RemoveDentry(parentIno, ownedName));
     }
 
     public void DeleteInode(long ino)
     {
-        if (ino == RootInode) return;
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM inodes WHERE ino = @ino;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        cmd.ExecuteNonQuery();
+        if (ino == SilkMetadataStore.RootInode)
+            return;
+
+        _deleteInodeCmd ??= PrepareCommand(SilkMetadataSql.DeleteInode);
+        _deleteInodeCmd.BindInt64(1, ino);
+        _deleteInodeCmd.ExecuteNonQuery();
     }
 
-    public void SetXAttr(long ino, string key, ReadOnlySpan<byte> value)
+    public void SetXAttr(long ino, ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText =
-            "INSERT INTO xattrs(ino, key, value) VALUES (@ino, @key, @value) ON CONFLICT(ino, key) DO UPDATE SET value = excluded.value;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        cmd.Parameters.AddWithValue("@key", key);
-        cmd.Parameters.Add("@value", SqliteType.Blob).Value = value.ToArray();
-        cmd.ExecuteNonQuery();
+        _setXAttrCmd ??= PrepareCommand(SilkMetadataSql.SetXAttr);
+        _setXAttrCmd.BindInt64(1, ino);
+        _setXAttrCmd.BindBlob(2, key);
+        _setXAttrCmd.BindBlob(3, value);
+        _setXAttrCmd.ExecuteNonQuery();
     }
 
-    public byte[]? GetXAttr(long ino, string key)
+    public byte[]? GetXAttr(long ino, ReadOnlySpan<byte> key)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT value FROM xattrs WHERE ino = @ino AND key = @key;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        cmd.Parameters.AddWithValue("@key", key);
-        var value = cmd.ExecuteScalar();
-        if (value == null || value is DBNull) return null;
-        return (byte[])value;
+        _getXAttrCmd ??= PrepareCommand(SilkMetadataSql.GetXAttr);
+        _getXAttrCmd.BindInt64(1, ino);
+        _getXAttrCmd.BindBlob(2, key);
+        try
+        {
+            return _getXAttrCmd.Step() ? _getXAttrCmd.ColumnBlobToArray(0) : null;
+        }
+        finally
+        {
+            _getXAttrCmd.Reset();
+        }
     }
 
-    public Dictionary<string, byte[]> ListXAttrs(long ino)
+    public List<SilkXAttrRecord> ListXAttrs(long ino)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT key, value FROM xattrs WHERE ino = @ino ORDER BY key ASC;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        using var reader = cmd.ExecuteReader();
-        var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        while (reader.Read())
-            result[reader.GetString(0)] = (byte[])reader["value"];
-        return result;
+        _listXAttrsCmd ??= PrepareCommand(SilkMetadataSql.ListXAttrs);
+        _listXAttrsCmd.BindInt64(1, ino);
+        try
+        {
+            var result = new List<SilkXAttrRecord>();
+            while (_listXAttrsCmd.Step())
+                result.Add(new SilkXAttrRecord(_listXAttrsCmd.ColumnBlobToArray(0), _listXAttrsCmd.ColumnBlobToArray(1)));
+            return result;
+        }
+        finally
+        {
+            _listXAttrsCmd.Reset();
+        }
     }
 
-    public void RemoveXAttr(long ino, string key)
+    public void RemoveXAttr(long ino, ReadOnlySpan<byte> key)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM xattrs WHERE ino = @ino AND key = @key;";
-        cmd.Parameters.AddWithValue("@ino", ino);
-        cmd.Parameters.AddWithValue("@key", key);
-        cmd.ExecuteNonQuery();
+        _removeXAttrCmd ??= PrepareCommand(SilkMetadataSql.RemoveXAttr);
+        _removeXAttrCmd.BindInt64(1, ino);
+        _removeXAttrCmd.BindBlob(2, key);
+        _removeXAttrCmd.ExecuteNonQuery();
     }
 
-    public void MarkWhiteout(long parentIno, string name)
+    public void MarkWhiteout(long parentIno, ReadOnlySpan<byte> name)
     {
-        if (string.IsNullOrWhiteSpace(name))
+        if (name.IsEmpty)
             throw new ArgumentException("Whiteout name cannot be empty.", nameof(name));
-        ExecuteTransaction(tx => tx.MarkWhiteout(parentIno, name));
+        var ownedName = name.ToArray();
+        ExecuteTransaction(tx => tx.MarkWhiteout(parentIno, ownedName));
     }
 
-    public bool HasWhiteout(long parentIno, string name)
+    public bool HasWhiteout(long parentIno, ReadOnlySpan<byte> name)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(1) FROM whiteouts WHERE parent_ino = @p AND name = @n AND opaque = 0;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", name);
-        return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+        _hasWhiteoutCmd ??= PrepareCommand(SilkMetadataSql.HasWhiteout);
+        _hasWhiteoutCmd.BindInt64(1, parentIno);
+        _hasWhiteoutCmd.BindBlob(2, name);
+        return _hasWhiteoutCmd.ExecuteScalarInt64() > 0;
     }
 
-    public void ClearWhiteout(long parentIno, string name)
+    public void ClearWhiteout(long parentIno, ReadOnlySpan<byte> name)
     {
-        ExecuteTransaction(tx => tx.ClearWhiteout(parentIno, name));
+        var ownedName = name.ToArray();
+        ExecuteTransaction(tx => tx.ClearWhiteout(parentIno, ownedName));
     }
 
     public void MarkOpaque(long parentIno)
@@ -379,322 +482,273 @@ public sealed class SilkMetadataStore
 
     public bool IsOpaque(long parentIno)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(1) FROM whiteouts WHERE parent_ino = @p AND name = @n AND opaque = 1;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", OpaqueMarkerName);
-        return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+        _isOpaqueCmd ??= PrepareCommand(SilkMetadataSql.IsOpaque);
+        _isOpaqueCmd.BindInt64(1, parentIno);
+        return _isOpaqueCmd.ExecuteScalarInt64() > 0;
     }
 
     public void ClearOpaque(long parentIno)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM whiteouts WHERE parent_ino = @p AND name = @n AND opaque = 1;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", OpaqueMarkerName);
-        cmd.ExecuteNonQuery();
+        _clearOpaqueCmd ??= PrepareCommand(SilkMetadataSql.ClearOpaque);
+        _clearOpaqueCmd.BindInt64(1, parentIno);
+        _clearOpaqueCmd.ExecuteNonQuery();
     }
 
-    private SqliteConnection OpenConnection()
+    public void Dispose()
     {
-        var conn = new SqliteConnection(_connectionString);
-        conn.Open();
-        return conn;
-    }
-
-    private static void EnsureSqliteProviderInitialized()
-    {
-        if (Interlocked.Exchange(ref _sqliteInit, 1) != 0)
+        if (_disposed)
             return;
-        raw.SetProvider(new SQLite3Provider_sqlite3());
+
+        DisposeCommand(ref _clearOpaqueCmd);
+        DisposeCommand(ref _clearWhiteoutCmd);
+        DisposeCommand(ref _createInodeCmd);
+        DisposeCommand(ref _deleteInodeCmd);
+        DisposeCommand(ref _getInodeCmd);
+        DisposeCommand(ref _getXAttrCmd);
+        DisposeCommand(ref _hasWhiteoutCmd);
+        DisposeCommand(ref _inodeExistsCmd);
+        DisposeCommand(ref _isOpaqueCmd);
+        DisposeCommand(ref _listDentriesByParentCmd);
+        DisposeCommand(ref _listDentriesCmd);
+        DisposeCommand(ref _listInodesCmd);
+        DisposeCommand(ref _listOrphanInodesCmd);
+        DisposeCommand(ref _listXAttrsCmd);
+        DisposeCommand(ref _lookupDentryCmd);
+        DisposeCommand(ref _markOpaqueCmd);
+        DisposeCommand(ref _markWhiteoutCmd);
+        DisposeCommand(ref _removeXAttrCmd);
+        DisposeCommand(ref _removeDentryCmd);
+        DisposeCommand(ref _setXAttrCmd);
+        DisposeCommand(ref _upsertDentryCmd);
+        DisposeCommand(ref _upsertInodeCmd);
+        _conn.Dispose();
+        _disposed = true;
     }
 
-    private static void Exec(SqliteConnection conn, SqliteTransaction tx, string sql)
+    private SilkSqliteStatement PrepareCommand(ReadOnlySpan<byte> sql)
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
+        return _conn.Prepare(sql);
     }
 
-    private static long ScalarLong(SqliteConnection conn, SqliteTransaction tx, string sql)
+    internal SilkSqliteStatement GetClearWhiteoutCommand()
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = sql;
-        return Convert.ToInt64(cmd.ExecuteScalar());
+        return _clearWhiteoutCmd ??= PrepareCommand(SilkMetadataSql.ClearWhiteout);
     }
 
-    private static void UpsertInodeCore(SqliteConnection conn, SqliteTransaction tx, long ino, SilkInodeKind kind,
-        int mode,
-        int uid, int gid, int nlink, uint rdev, long size, long? atimeNs = null, long? mtimeNs = null,
-        long? ctimeNs = null)
+    internal SilkSqliteStatement GetMarkOpaqueCommand()
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-                          INSERT INTO inodes(ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns)
-                          VALUES (@ino, @kind, @mode, @uid, @gid, @nlink, @rdev, @size, @now, @now, @now)
-                          ON CONFLICT(ino) DO UPDATE SET
-                            kind = excluded.kind,
-                            mode = excluded.mode,
-                            uid = excluded.uid,
-                            gid = excluded.gid,
-                            nlink = excluded.nlink,
-                            rdev = excluded.rdev,
-                            size = excluded.size,
-                            mtime_ns = excluded.mtime_ns,
-                            ctime_ns = excluded.ctime_ns;
-                          """;
-        cmd.Parameters.AddWithValue("@ino", ino);
-        cmd.Parameters.AddWithValue("@kind", (int)kind);
-        cmd.Parameters.AddWithValue("@mode", mode);
-        cmd.Parameters.AddWithValue("@uid", uid);
-        cmd.Parameters.AddWithValue("@gid", gid);
-        cmd.Parameters.AddWithValue("@nlink", nlink);
-        cmd.Parameters.AddWithValue("@rdev", (long)rdev);
-        cmd.Parameters.AddWithValue("@size", size);
-        cmd.Parameters.AddWithValue("@now", now);
-        cmd.ExecuteNonQuery();
+        return _markOpaqueCmd ??= PrepareCommand(SilkMetadataSql.MarkOpaque);
     }
 
-    private static void UpsertDentryCore(SqliteConnection conn, SqliteTransaction tx, long parentIno, string name,
-        long ino)
+    internal SilkSqliteStatement GetMarkWhiteoutCommand()
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText =
-            "INSERT INTO dentries(parent_ino, name, ino) VALUES (@p, @n, @i) ON CONFLICT(parent_ino, name) DO UPDATE SET ino = excluded.ino;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", name);
-        cmd.Parameters.AddWithValue("@i", ino);
-        cmd.ExecuteNonQuery();
+        return _markWhiteoutCmd ??= PrepareCommand(SilkMetadataSql.MarkWhiteout);
     }
 
-    private static void RemoveDentryCore(SqliteConnection conn, SqliteTransaction tx, long parentIno, string name)
+    internal SilkSqliteStatement GetRemoveDentryCommand()
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM dentries WHERE parent_ino = @p AND name = @n;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", name);
-        cmd.ExecuteNonQuery();
+        return _removeDentryCmd ??= PrepareCommand(SilkMetadataSql.RemoveDentry);
     }
 
-    private static void MarkWhiteoutCore(SqliteConnection conn, SqliteTransaction tx, long parentIno, string name)
+    internal SilkSqliteStatement GetUpsertDentryCommand()
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText =
-            "INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (@p, @n, 0) ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 0;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", name);
-        cmd.ExecuteNonQuery();
+        return _upsertDentryCmd ??= PrepareCommand(SilkMetadataSql.UpsertDentry);
     }
 
-    private static void ClearWhiteoutCore(SqliteConnection conn, SqliteTransaction tx, long parentIno, string name)
+    internal SilkSqliteStatement GetUpsertInodeCommand()
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM whiteouts WHERE parent_ino = @p AND name = @n;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", name);
-        cmd.ExecuteNonQuery();
+        return _upsertInodeCmd ??= PrepareCommand(SilkMetadataSql.UpsertInode);
     }
 
-    private static void MarkOpaqueCore(SqliteConnection conn, SqliteTransaction tx, long parentIno)
+    private static void DisposeCommand(ref SilkSqliteStatement? cmd)
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText =
-            "INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (@p, @n, 1) ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 1;";
-        cmd.Parameters.AddWithValue("@p", parentIno);
-        cmd.Parameters.AddWithValue("@n", OpaqueMarkerName);
-        cmd.ExecuteNonQuery();
+        cmd?.Dispose();
+        cmd = null;
     }
 
-    private SqliteConnection GetReadConnectionLocked()
+    private static SilkInodeRecord ReadInode(SilkSqliteStatement stmt)
     {
-        if (_readConnection is { State: ConnectionState.Open })
-            return _readConnection;
-
-        _readConnection?.Dispose();
-        _readConnection = OpenConnection();
-        _lookupDentryCmd = null;
-        _listDentriesByParentCmd = null;
-        return _readConnection;
+        return new SilkInodeRecord(
+            stmt.ColumnInt64(0),
+            (SilkInodeKind)stmt.ColumnInt32(1),
+            stmt.ColumnInt32(2),
+            stmt.ColumnInt32(3),
+            stmt.ColumnInt32(4),
+            stmt.ColumnInt64(5),
+            stmt.ColumnInt64(6),
+            stmt.ColumnInt64(7),
+            stmt.ColumnInt64(8),
+            stmt.ColumnInt64(9),
+            stmt.ColumnInt64(10));
     }
 
-    private SqliteCommand GetLookupDentryCommandLocked()
+    private static List<SilkDentryRecord> ReadDentries(SilkSqliteStatement stmt)
     {
-        if (_lookupDentryCmd != null) return _lookupDentryCmd;
-        var cmd = GetReadConnectionLocked().CreateCommand();
-        cmd.CommandText = "SELECT ino FROM dentries WHERE parent_ino = @p AND name = @n;";
-        cmd.Parameters.Add("@p", SqliteType.Integer);
-        cmd.Parameters.Add("@n", SqliteType.Text);
-        _lookupDentryCmd = cmd;
-        return cmd;
-    }
-
-    private SqliteCommand GetListDentriesByParentCommandLocked()
-    {
-        if (_listDentriesByParentCmd != null) return _listDentriesByParentCmd;
-        var cmd = GetReadConnectionLocked().CreateCommand();
-        cmd.CommandText = "SELECT parent_ino, name, ino FROM dentries WHERE parent_ino = @p ORDER BY name ASC;";
-        cmd.Parameters.Add("@p", SqliteType.Integer);
-        _listDentriesByParentCmd = cmd;
-        return cmd;
-    }
-
-    public sealed class SilkMetadataTransaction
-    {
-        private readonly SqliteConnection _conn;
-        private readonly SqliteTransaction _tx;
-        private SqliteCommand? _clearWhiteoutCmd;
-        private SqliteCommand? _markOpaqueCmd;
-        private SqliteCommand? _markWhiteoutCmd;
-        private SqliteCommand? _removeDentryCmd;
-        private SqliteCommand? _upsertDentryCmd;
-        private SqliteCommand? _upsertInodeCmd;
-
-        internal SilkMetadataTransaction(SqliteConnection conn, SqliteTransaction tx)
+        try
         {
-            _conn = conn;
-            _tx = tx;
+            var result = new List<SilkDentryRecord>();
+            while (stmt.Step())
+                result.Add(new SilkDentryRecord(stmt.ColumnInt64(0), stmt.ColumnBlobToArray(1), stmt.ColumnInt64(2)));
+            return result;
         }
-
-        public void UpsertInode(long ino, SilkInodeKind kind, int mode, int uid, int gid, int nlink = 1, uint rdev = 0,
-            long size = 0, long? atimeNs = null, long? mtimeNs = null, long? ctimeNs = null)
+        finally
         {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
-            var effectiveAtime = atimeNs ?? now;
-            var effectiveMtime = mtimeNs ?? now;
-            var effectiveCtime = ctimeNs ?? now;
-            _upsertInodeCmd ??= PrepareCommand("""
-                                               INSERT INTO inodes(ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns)
-                                               VALUES (@ino, @kind, @mode, @uid, @gid, @nlink, @rdev, @size, @atime, @mtime, @ctime)
-                                               ON CONFLICT(ino) DO UPDATE SET
-                                                 kind = excluded.kind,
-                                                 mode = excluded.mode,
-                                                 uid = excluded.uid,
-                                                 gid = excluded.gid,
-                                                 nlink = excluded.nlink,
-                                                 rdev = excluded.rdev,
-                                                 size = excluded.size,
-                                                 atime_ns = excluded.atime_ns,
-                                                 mtime_ns = excluded.mtime_ns,
-                                                 ctime_ns = excluded.ctime_ns;
-                                               """,
-                cmd =>
-                {
-                    cmd.Parameters.Add("@ino", SqliteType.Integer);
-                    cmd.Parameters.Add("@kind", SqliteType.Integer);
-                    cmd.Parameters.Add("@mode", SqliteType.Integer);
-                    cmd.Parameters.Add("@uid", SqliteType.Integer);
-                    cmd.Parameters.Add("@gid", SqliteType.Integer);
-                    cmd.Parameters.Add("@nlink", SqliteType.Integer);
-                    cmd.Parameters.Add("@rdev", SqliteType.Integer);
-                    cmd.Parameters.Add("@size", SqliteType.Integer);
-                    cmd.Parameters.Add("@atime", SqliteType.Integer);
-                    cmd.Parameters.Add("@mtime", SqliteType.Integer);
-                    cmd.Parameters.Add("@ctime", SqliteType.Integer);
-                });
-            _upsertInodeCmd.Parameters["@ino"].Value = ino;
-            _upsertInodeCmd.Parameters["@kind"].Value = (int)kind;
-            _upsertInodeCmd.Parameters["@mode"].Value = mode;
-            _upsertInodeCmd.Parameters["@uid"].Value = uid;
-            _upsertInodeCmd.Parameters["@gid"].Value = gid;
-            _upsertInodeCmd.Parameters["@nlink"].Value = nlink;
-            _upsertInodeCmd.Parameters["@rdev"].Value = (long)rdev;
-            _upsertInodeCmd.Parameters["@size"].Value = size;
-            _upsertInodeCmd.Parameters["@atime"].Value = effectiveAtime;
-            _upsertInodeCmd.Parameters["@mtime"].Value = effectiveMtime;
-            _upsertInodeCmd.Parameters["@ctime"].Value = effectiveCtime;
-            _upsertInodeCmd.ExecuteNonQuery();
-        }
-
-        public void UpsertDentry(long parentIno, string name, long ino)
-        {
-            _upsertDentryCmd ??= PrepareCommand(
-                "INSERT INTO dentries(parent_ino, name, ino) VALUES (@p, @n, @i) ON CONFLICT(parent_ino, name) DO UPDATE SET ino = excluded.ino;",
-                cmd =>
-                {
-                    cmd.Parameters.Add("@p", SqliteType.Integer);
-                    cmd.Parameters.Add("@n", SqliteType.Text);
-                    cmd.Parameters.Add("@i", SqliteType.Integer);
-                });
-            _upsertDentryCmd.Parameters["@p"].Value = parentIno;
-            _upsertDentryCmd.Parameters["@n"].Value = name;
-            _upsertDentryCmd.Parameters["@i"].Value = ino;
-            _upsertDentryCmd.ExecuteNonQuery();
-        }
-
-        public void RemoveDentry(long parentIno, string name)
-        {
-            _removeDentryCmd ??= PrepareCommand(
-                "DELETE FROM dentries WHERE parent_ino = @p AND name = @n;",
-                cmd =>
-                {
-                    cmd.Parameters.Add("@p", SqliteType.Integer);
-                    cmd.Parameters.Add("@n", SqliteType.Text);
-                });
-            _removeDentryCmd.Parameters["@p"].Value = parentIno;
-            _removeDentryCmd.Parameters["@n"].Value = name;
-            _removeDentryCmd.ExecuteNonQuery();
-        }
-
-        public void MarkWhiteout(long parentIno, string name)
-        {
-            _markWhiteoutCmd ??= PrepareCommand(
-                "INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (@p, @n, 0) ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 0;",
-                cmd =>
-                {
-                    cmd.Parameters.Add("@p", SqliteType.Integer);
-                    cmd.Parameters.Add("@n", SqliteType.Text);
-                });
-            _markWhiteoutCmd.Parameters["@p"].Value = parentIno;
-            _markWhiteoutCmd.Parameters["@n"].Value = name;
-            _markWhiteoutCmd.ExecuteNonQuery();
-        }
-
-        public void ClearWhiteout(long parentIno, string name)
-        {
-            _clearWhiteoutCmd ??= PrepareCommand(
-                "DELETE FROM whiteouts WHERE parent_ino = @p AND name = @n;",
-                cmd =>
-                {
-                    cmd.Parameters.Add("@p", SqliteType.Integer);
-                    cmd.Parameters.Add("@n", SqliteType.Text);
-                });
-            _clearWhiteoutCmd.Parameters["@p"].Value = parentIno;
-            _clearWhiteoutCmd.Parameters["@n"].Value = name;
-            _clearWhiteoutCmd.ExecuteNonQuery();
-        }
-
-        public void MarkOpaque(long parentIno)
-        {
-            _markOpaqueCmd ??= PrepareCommand(
-                "INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (@p, @n, 1) ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 1;",
-                cmd =>
-                {
-                    cmd.Parameters.Add("@p", SqliteType.Integer);
-                    cmd.Parameters.Add("@n", SqliteType.Text);
-                });
-            _markOpaqueCmd.Parameters["@p"].Value = parentIno;
-            _markOpaqueCmd.Parameters["@n"].Value = OpaqueMarkerName;
-            _markOpaqueCmd.ExecuteNonQuery();
-        }
-
-        private SqliteCommand PrepareCommand(string sql, Action<SqliteCommand> configureParameters)
-        {
-            var cmd = _conn.CreateCommand();
-            cmd.Transaction = _tx;
-            cmd.CommandText = sql;
-            configureParameters(cmd);
-            return cmd;
+            stmt.Reset();
         }
     }
+}
+
+internal static class SilkMetadataSql
+{
+    internal static ReadOnlySpan<byte> PragmaJournalModeWal => "PRAGMA journal_mode=WAL"u8;
+
+    internal static ReadOnlySpan<byte> CreateMetaTable => """
+                                                           CREATE TABLE IF NOT EXISTS meta (
+                                                             k TEXT PRIMARY KEY,
+                                                             v TEXT NOT NULL
+                                                           )
+                                                           """u8;
+
+    internal static ReadOnlySpan<byte> CreateInodesTable => """
+                                                             CREATE TABLE IF NOT EXISTS inodes (
+                                                               ino INTEGER PRIMARY KEY AUTOINCREMENT,
+                                                               kind INTEGER NOT NULL,
+                                                               mode INTEGER NOT NULL,
+                                                               uid INTEGER NOT NULL,
+                                                               gid INTEGER NOT NULL,
+                                                               nlink INTEGER NOT NULL,
+                                                               rdev INTEGER NOT NULL,
+                                                               size INTEGER NOT NULL,
+                                                               atime_ns INTEGER NOT NULL,
+                                                               mtime_ns INTEGER NOT NULL,
+                                                               ctime_ns INTEGER NOT NULL
+                                                             )
+                                                             """u8;
+
+    internal static ReadOnlySpan<byte> CreateDentriesTable => """
+                                                               CREATE TABLE IF NOT EXISTS dentries (
+                                                                 parent_ino INTEGER NOT NULL,
+                                                                 name BLOB NOT NULL,
+                                                                 ino INTEGER NOT NULL,
+                                                                 PRIMARY KEY (parent_ino, name),
+                                                                 FOREIGN KEY (ino) REFERENCES inodes(ino) ON DELETE CASCADE
+                                                               )
+                                                               """u8;
+
+    internal static ReadOnlySpan<byte> CreateXAttrsTable => """
+                                                             CREATE TABLE IF NOT EXISTS xattrs (
+                                                               ino INTEGER NOT NULL,
+                                                               key BLOB NOT NULL,
+                                                               value BLOB NOT NULL,
+                                                               PRIMARY KEY (ino, key),
+                                                               FOREIGN KEY (ino) REFERENCES inodes(ino) ON DELETE CASCADE
+                                                             )
+                                                             """u8;
+
+    internal static ReadOnlySpan<byte> CreateWhiteoutsTable => """
+                                                                CREATE TABLE IF NOT EXISTS whiteouts (
+                                                                  parent_ino INTEGER NOT NULL,
+                                                                  name BLOB NOT NULL,
+                                                                  opaque INTEGER NOT NULL DEFAULT 0,
+                                                                  PRIMARY KEY (parent_ino, name)
+                                                                )
+                                                                """u8;
+
+    internal static ReadOnlySpan<byte> DropInodeObjectsTable => "DROP TABLE IF EXISTS inode_objects"u8;
+    internal static ReadOnlySpan<byte> DropObjectsTable => "DROP TABLE IF EXISTS objects"u8;
+
+    internal static ReadOnlySpan<byte> GetSchemaVersion => "SELECT CAST(v AS BLOB) FROM meta WHERE k = 'schema_version'"u8;
+
+    internal static ReadOnlySpan<byte> UpsertSchemaVersion => """
+                                                               INSERT INTO meta(k, v) VALUES ('schema_version', CAST(?1 AS TEXT))
+                                                               ON CONFLICT(k) DO UPDATE SET v = excluded.v
+                                                               """u8;
+
+    internal static ReadOnlySpan<byte> CountRootInode => "SELECT COUNT(1) FROM inodes WHERE ino = 1"u8;
+
+    internal static ReadOnlySpan<byte> InsertRootInode => """
+                                                           INSERT INTO inodes(ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns)
+                                                           VALUES (1, 2, 511, 0, 0, 2, 0, 0, ?1, ?1, ?1)
+                                                           """u8;
+
+    internal static ReadOnlySpan<byte> CreateInode => """
+                                                       INSERT INTO inodes(kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns)
+                                                       VALUES (?1, ?2, ?3, ?4, 1, ?5, 0, ?6, ?6, ?6)
+                                                       """u8;
+
+    internal static ReadOnlySpan<byte> InodeExists => "SELECT COUNT(1) FROM inodes WHERE ino = ?1"u8;
+
+    internal static ReadOnlySpan<byte> GetInode => """
+                                                    SELECT ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns
+                                                    FROM inodes
+                                                    WHERE ino = ?1
+                                                    """u8;
+
+    internal static ReadOnlySpan<byte> ListInodes => """
+                                                      SELECT ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns
+                                                      FROM inodes
+                                                      ORDER BY ino ASC
+                                                      """u8;
+
+    internal static ReadOnlySpan<byte> ListOrphanInodes => "SELECT ino FROM inodes WHERE ino <> 1 AND nlink <= 0 ORDER BY ino ASC"u8;
+
+    internal static ReadOnlySpan<byte> LookupDentry => "SELECT ino FROM dentries WHERE parent_ino = ?1 AND name = ?2"u8;
+
+    internal static ReadOnlySpan<byte> ListDentries => "SELECT parent_ino, name, ino FROM dentries ORDER BY parent_ino ASC, name ASC"u8;
+
+    internal static ReadOnlySpan<byte> ListDentriesByParent => "SELECT parent_ino, name, ino FROM dentries WHERE parent_ino = ?1 ORDER BY name ASC"u8;
+
+    internal static ReadOnlySpan<byte> DeleteInode => "DELETE FROM inodes WHERE ino = ?1"u8;
+
+    internal static ReadOnlySpan<byte> SetXAttr => """
+                                                    INSERT INTO xattrs(ino, key, value) VALUES (?1, ?2, ?3)
+                                                    ON CONFLICT(ino, key) DO UPDATE SET value = excluded.value
+                                                    """u8;
+
+    internal static ReadOnlySpan<byte> GetXAttr => "SELECT value FROM xattrs WHERE ino = ?1 AND key = ?2"u8;
+
+    internal static ReadOnlySpan<byte> ListXAttrs => "SELECT key, value FROM xattrs WHERE ino = ?1 ORDER BY key ASC"u8;
+
+    internal static ReadOnlySpan<byte> RemoveXAttr => "DELETE FROM xattrs WHERE ino = ?1 AND key = ?2"u8;
+
+    internal static ReadOnlySpan<byte> HasWhiteout => "SELECT COUNT(1) FROM whiteouts WHERE parent_ino = ?1 AND name = ?2 AND opaque = 0"u8;
+
+    internal static ReadOnlySpan<byte> IsOpaque => "SELECT COUNT(1) FROM whiteouts WHERE parent_ino = ?1 AND name = X'2E77682E2E77682E2E6F7071' AND opaque = 1"u8;
+
+    internal static ReadOnlySpan<byte> ClearOpaque => "DELETE FROM whiteouts WHERE parent_ino = ?1 AND name = X'2E77682E2E77682E2E6F7071' AND opaque = 1"u8;
+
+    internal static ReadOnlySpan<byte> ClearWhiteout => "DELETE FROM whiteouts WHERE parent_ino = ?1 AND name = ?2"u8;
+
+    internal static ReadOnlySpan<byte> MarkOpaque => """
+                                                      INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (?1, X'2E77682E2E77682E2E6F7071', 1)
+                                                      ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 1
+                                                      """u8;
+
+    internal static ReadOnlySpan<byte> MarkWhiteout => """
+                                                        INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (?1, ?2, 0)
+                                                        ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 0
+                                                        """u8;
+
+    internal static ReadOnlySpan<byte> RemoveDentry => "DELETE FROM dentries WHERE parent_ino = ?1 AND name = ?2"u8;
+
+    internal static ReadOnlySpan<byte> UpsertDentry => """
+                                                        INSERT INTO dentries(parent_ino, name, ino) VALUES (?1, ?2, ?3)
+                                                        ON CONFLICT(parent_ino, name) DO UPDATE SET ino = excluded.ino
+                                                        """u8;
+
+    internal static ReadOnlySpan<byte> UpsertInode => """
+                                                       INSERT INTO inodes(ino, kind, mode, uid, gid, nlink, rdev, size, atime_ns, mtime_ns, ctime_ns)
+                                                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                                       ON CONFLICT(ino) DO UPDATE SET
+                                                         kind = excluded.kind,
+                                                         mode = excluded.mode,
+                                                         uid = excluded.uid,
+                                                         gid = excluded.gid,
+                                                         nlink = excluded.nlink,
+                                                         rdev = excluded.rdev,
+                                                         size = excluded.size,
+                                                         atime_ns = excluded.atime_ns,
+                                                         mtime_ns = excluded.mtime_ns,
+                                                         ctime_ns = excluded.ctime_ns
+                                                       """u8;
 }

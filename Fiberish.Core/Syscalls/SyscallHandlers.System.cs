@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Fiberish.Auth.Cred;
@@ -18,6 +17,11 @@ public partial class SyscallManager
 {
     private const long VirtualCpuHz = 1_000_000_000L; // Assume a fixed 1 GHz virtual CPU.
     private const int UserHz = 100; // Linux i386 userspace clock ticks per second for times().
+    private const int SysInfo32Size = 64;
+    private const int Rusage32Size = 72;
+    private const int RusageSelf = 0;
+    private const int RusageChildren = -1;
+    private const int RusageThread = 1;
 
     private const int SupportedMembarrierCommands =
         LinuxConstants.MEMBARRIER_CMD_GLOBAL |
@@ -91,6 +95,37 @@ public partial class SyscallManager
         return ticks;
     }
 
+    private async ValueTask<int> SysGetRusage(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        var who = unchecked((int)a1);
+        var usagePtr = a2;
+
+        long userUsec;
+        long systemUsec;
+
+        switch (who)
+        {
+            case RusageSelf:
+            case RusageThread:
+                // We do not maintain precise per-task accounting yet, so expose the emulator's
+                // virtual CPU clock as user time and keep system time at zero.
+                userUsec = GetVirtualCpuCycles() / 1_000L;
+                systemUsec = 0;
+                break;
+            case RusageChildren:
+                userUsec = 0;
+                systemUsec = 0;
+                break;
+            default:
+                return -(int)Errno.EINVAL;
+        }
+
+        if (!WriteRusage32(engine, usagePtr, userUsec, systemUsec))
+            return -(int)Errno.EFAULT;
+
+        return 0;
+    }
+
     private async ValueTask<int> SysUname(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var t = engine.Owner as FiberTask;
@@ -122,10 +157,14 @@ public partial class SyscallManager
         var t = engine.Owner as FiberTask;
         if (t == null) return -(int)Errno.EPERM;
 
-        var snapshot = MemoryStatsSnapshot.Capture(this);
-        var totalBytes = Math.Max(0, snapshot.MemTotalBytes);
-        var freeBytes = Math.Max(0, snapshot.FreeBytes);
-        var sharedBytes = Math.Max(0, snapshot.ShmemBytes);
+        var trackedPages = MemoryContext.AddressSpacePolicy.GetTrackedPageCounts();
+        var totalCachedBytes = Math.Max(0, trackedPages.TotalPages) * LinuxConstants.PageSize;
+        var shmemBytes = Math.Max(0, trackedPages.ShmemPages) * LinuxConstants.PageSize;
+        var sharedBytes = Math.Max(0, shmemBytes + SysVShm.GetResidentBytesSnapshot());
+        var allocatedBytes = Math.Max(0, MemoryContext.GetAllocatedBytes() + totalCachedBytes);
+        var quotaBytes = MemoryContext.MemoryQuotaBytes;
+        var totalBytes = Math.Max(0, quotaBytes > 0 ? quotaBytes : Math.Max(allocatedBytes, 256L * 1024 * 1024));
+        var freeBytes = Math.Max(0, totalBytes - allocatedBytes);
         var bufferBytes = 0L; // /proc/meminfo currently reports Buffers: 0
         var totalSwapBytes = 0L;
         var freeSwapBytes = 0L;
@@ -152,42 +191,29 @@ public partial class SyscallManager
         }
 
         var scheduler = t.CommonKernel;
-        var processCount = scheduler?.GetProcessesSnapshot().Count ?? 1;
+        var processCount = scheduler?.ProcessCount ?? 1;
         if (processCount <= 0) processCount = 1;
         if (processCount > short.MaxValue) processCount = short.MaxValue;
 
-        var info = new SysInfo
-        {
-            Uptime = GetSysinfoUptimeSeconds(),
-            Loads = [65536, 65536, 65536],
-            TotalRam = ToSysValue(totalBytes),
-            FreeRam = ToSysValue(freeBytes),
-            SharedRam = ToSysValue(sharedBytes),
-            BufferRam = ToSysValue(bufferBytes),
-            TotalSwap = ToSysValue(totalSwapBytes),
-            FreeSwap = ToSysValue(freeSwapBytes),
-            Procs = (short)processCount,
-            TotalHigh = ToSysValue(totalHighBytes),
-            FreeHigh = ToSysValue(freeHighBytes),
-            MemUnit = memUnit,
-            Padding = new byte[8]
-        };
-
         if (sysinfoAddr != 0)
         {
-            var size = Marshal.SizeOf<SysInfo>();
-            var buffer = new byte[size];
-            var ptr = Marshal.AllocHGlobal(size);
-            try
-            {
-                Marshal.StructureToPtr(info, ptr, false);
-                Marshal.Copy(ptr, buffer, 0, size);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(ptr);
-            }
-
+            Span<byte> buffer = stackalloc byte[SysInfo32Size];
+            buffer.Clear();
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(0, 4), GetSysinfoUptimeSeconds());
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(4, 4), 65536);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(8, 4), 65536);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(12, 4), 65536);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(16, 4), ToSysValue(totalBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(20, 4), ToSysValue(freeBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(24, 4), ToSysValue(sharedBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(28, 4), ToSysValue(bufferBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(32, 4), ToSysValue(totalSwapBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(36, 4), ToSysValue(freeSwapBytes));
+            BinaryPrimitives.WriteInt16LittleEndian(buffer.Slice(40, 2), (short)processCount);
+            BinaryPrimitives.WriteInt16LittleEndian(buffer.Slice(42, 2), 0);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(44, 4), ToSysValue(totalHighBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(48, 4), ToSysValue(freeHighBytes));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(52, 4), memUnit);
             if (!engine.CopyToUser(sysinfoAddr, buffer)) return -(int)Errno.EFAULT;
         }
 
@@ -212,6 +238,46 @@ public partial class SyscallManager
     {
         var task = engine.Owner as FiberTask;
         return task?.TID ?? -1;
+    }
+
+    private async ValueTask<int> SysSchedGetParam(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
+        uint a6)
+    {
+        var task = engine.Owner as FiberTask;
+        if (task == null) return -(int)Errno.EPERM;
+
+        var pid = (int)a1;
+        var paramPtr = a2;
+        if (paramPtr == 0) return -(int)Errno.EFAULT;
+
+        if (pid != 0)
+        {
+            var targetTask = task.CommonKernel.GetTask(pid);
+            if (targetTask == null) return -(int)Errno.ESRCH;
+        }
+
+        // Linux i386 struct sched_param currently only contains one int sched_priority.
+        Span<byte> param = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(param, 0);
+        if (!engine.CopyToUser(paramPtr, param)) return -(int)Errno.EFAULT;
+
+        return 0;
+    }
+
+    private async ValueTask<int> SysSchedGetScheduler(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
+        uint a6)
+    {
+        var task = engine.Owner as FiberTask;
+        if (task == null) return -(int)Errno.EPERM;
+
+        var pid = (int)a1;
+        if (pid != 0)
+        {
+            var targetTask = task.CommonKernel.GetTask(pid);
+            if (targetTask == null) return -(int)Errno.ESRCH;
+        }
+
+        return LinuxConstants.SCHED_OTHER;
     }
 
     private async ValueTask<int> SysSchedGetAffinity(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
@@ -376,30 +442,28 @@ public partial class SyscallManager
         var clockId = (int)a1;
         var tsPtr = a2;
 
-        long secs;
-        long nsecs;
-
-        if (clockId == LinuxConstants.CLOCK_REALTIME)
-        {
-            var ticks = DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks;
-            secs = ticks / TimeSpan.TicksPerSecond;
-            nsecs = ticks % TimeSpan.TicksPerSecond * 100;
-        }
-        else
-        {
-            // CLOCK_MONOTONIC and others
-            // Use Stopwatch for high precision
-            var freq = Stopwatch.Frequency;
-            var ticks = Stopwatch.GetTimestamp();
-
-            secs = ticks / freq;
-            nsecs = ticks % freq * 1000000000 / freq;
-        }
+        if (!TryGetClockTime(clockId, out var secs, out var nsecs))
+            return -(int)Errno.EINVAL;
 
         var buf = new byte[8];
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), (int)secs);
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4, 4), (int)nsecs);
         if (!engine.CopyToUser(tsPtr, buf)) return -(int)Errno.EFAULT;
+
+        return 0;
+    }
+
+    private async ValueTask<int> SysClockGetRes(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
+        uint a6)
+    {
+        var clockId = (int)a1;
+        var resPtr = a2;
+
+        if (!TryGetClockResolution(clockId, out var resolutionNs))
+            return -(int)Errno.EINVAL;
+
+        if (resPtr != 0 && !WriteTimespec32(engine, resPtr, resolutionNs))
+            return -(int)Errno.EFAULT;
 
         return 0;
     }
@@ -410,24 +474,8 @@ public partial class SyscallManager
         var clockId = (int)a1;
         var tsPtr = a2;
 
-        long secs;
-        long nsecs;
-
-        if (clockId == LinuxConstants.CLOCK_REALTIME)
-        {
-            var ticks = DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks;
-            secs = ticks / TimeSpan.TicksPerSecond;
-            nsecs = ticks % TimeSpan.TicksPerSecond * 100;
-        }
-        else
-        {
-            // CLOCK_MONOTONIC and others
-            var freq = Stopwatch.Frequency;
-            var ticks = Stopwatch.GetTimestamp();
-
-            secs = ticks / freq;
-            nsecs = ticks % freq * 1000000000 / freq;
-        }
+        if (!TryGetClockTime(clockId, out var secs, out var nsecs))
+            return -(int)Errno.EINVAL;
 
         var buf = new byte[16];
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), secs);
@@ -478,6 +526,7 @@ public partial class SyscallManager
                 var remainingNs = Math.Max(0L, requestedNs - elapsedNs);
                 if (!WriteTimespec32(engine, a2, remainingNs)) return -(int)Errno.EFAULT;
             }
+
             return -(int)Errno.ERESTARTSYS;
         }
 
@@ -527,6 +576,7 @@ public partial class SyscallManager
                 var remainingNs = Math.Max(0L, durationNs - elapsedNs);
                 if (!WriteTimespec64(engine, remPtr, remainingNs)) return -(int)Errno.EFAULT;
             }
+
             return -(int)Errno.ERESTARTSYS;
         }
 
@@ -548,11 +598,87 @@ public partial class SyscallManager
         return secs * 1_000_000_000L + rem * 1_000_000_000L / freq;
     }
 
+    private static bool TryGetClockTime(int clockId, out long secs, out long nsecs)
+    {
+        switch (clockId)
+        {
+            case LinuxConstants.CLOCK_REALTIME:
+            case LinuxConstants.CLOCK_REALTIME_COARSE:
+            {
+                var ticks = DateTime.UtcNow.Ticks - DateTime.UnixEpoch.Ticks;
+                secs = ticks / TimeSpan.TicksPerSecond;
+                nsecs = ticks % TimeSpan.TicksPerSecond * 100;
+                return true;
+            }
+            case LinuxConstants.CLOCK_MONOTONIC:
+            case LinuxConstants.CLOCK_MONOTONIC_RAW:
+            case LinuxConstants.CLOCK_MONOTONIC_COARSE:
+            case LinuxConstants.CLOCK_BOOTTIME:
+            {
+                // We currently have one monotonic time source and no suspend accounting,
+                // so RAW/COARSE/BOOTTIME are approximated with the scheduler monotonic clock.
+                var freq = Stopwatch.Frequency;
+                var ticks = Stopwatch.GetTimestamp();
+                secs = ticks / freq;
+                nsecs = ticks % freq * 1_000_000_000L / freq;
+                return true;
+            }
+            case LinuxConstants.CLOCK_PROCESS_CPUTIME_ID:
+            case LinuxConstants.CLOCK_THREAD_CPUTIME_ID:
+                // We don't maintain per-process or per-thread CPU accounting yet.
+                secs = 0;
+                nsecs = 0;
+                return false;
+            default:
+                secs = 0;
+                nsecs = 0;
+                return false;
+        }
+    }
+
+    private static bool TryGetClockResolution(int clockId, out long resolutionNs)
+    {
+        switch (clockId)
+        {
+            case LinuxConstants.CLOCK_REALTIME:
+            case LinuxConstants.CLOCK_REALTIME_COARSE:
+            case LinuxConstants.CLOCK_MONOTONIC:
+            case LinuxConstants.CLOCK_MONOTONIC_RAW:
+            case LinuxConstants.CLOCK_MONOTONIC_COARSE:
+            case LinuxConstants.CLOCK_BOOTTIME:
+                resolutionNs = 1_000_000;
+                return true;
+            case LinuxConstants.CLOCK_PROCESS_CPUTIME_ID:
+            case LinuxConstants.CLOCK_THREAD_CPUTIME_ID:
+                resolutionNs = 0;
+                return false;
+            default:
+                resolutionNs = 0;
+                return false;
+        }
+    }
+
     private static bool WriteTimespec32(Engine engine, uint ptr, long totalNs)
     {
         var buf = new byte[8];
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), (int)(totalNs / 1_000_000_000L));
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4, 4), (int)(totalNs % 1_000_000_000L));
+        return engine.CopyToUser(ptr, buf);
+    }
+
+    private static bool WriteRusage32(Engine engine, uint ptr, long userUsec, long systemUsec, int maxRssKiB = 0)
+    {
+        if (ptr == 0) return false;
+
+        Span<byte> buf = stackalloc byte[Rusage32Size];
+        buf.Clear();
+
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(0, 4), (int)(userUsec / 1_000_000L));
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4, 4), (int)(userUsec % 1_000_000L));
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(8, 4), (int)(systemUsec / 1_000_000L));
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(12, 4), (int)(systemUsec % 1_000_000L));
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(16, 4), maxRssKiB);
+
         return engine.CopyToUser(ptr, buf);
     }
 
@@ -635,7 +761,7 @@ public partial class SyscallManager
                 return 0;
 
             default:
-                Logger.LogWarning($"[SysPrctl] Unhandled option: {option}");
+                LogUnhandledPrctlOption(option);
                 return 0; // Success for many non-critical options
         }
     }

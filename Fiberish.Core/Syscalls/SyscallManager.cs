@@ -35,46 +35,84 @@ public partial class SyscallManager
     private int _closed;
     private SharedLoopbackNetNamespace? _privateNetNamespace;
 
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
     public SyscallManager(Engine engine, VMAManager mem, uint brk, TtyDiscipline? tty = null,
         DeviceNumberManager? deviceNumbers = null)
     {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(mem);
+        if (!ReferenceEquals(engine.MemoryContext, mem.MemoryContext))
+            throw new InvalidOperationException("Engine and VMAManager must share the same MemoryRuntimeContext.");
+
         _mountNamespace = new MountNamespace();
         _sharedFdTable = new SharedFdTable();
         _sharedUnixSocketNamespace = new SharedUnixSocketNamespace();
         _sharedFsState = new SharedFsState();
         DeviceNumbers = deviceNumbers ?? new DeviceNumberManager();
         CurrentSyscallEngine = engine;
+        MemoryContext = mem.MemoryContext;
         Mem = mem;
         BrkAddr = brk;
         BrkBase = brk;
         Tty = tty;
         Futex = new FutexManager();
-        SysVShm = new SysVShmManager(mem.Backings);
+        SysVShm = new SysVShmManager(MemoryContext, DeviceNumbers);
         SysVSem = new SysVSemManager();
 
         RegisterEngine(engine);
 
         // Register default filesystems
-        FileSystemRegistry.TryRegister(new FileSystemType { Name = "hostfs", Factory = devMgr => new Hostfs(devMgr) });
-        FileSystemRegistry.TryRegister(new FileSystemType { Name = "tmpfs", Factory = devMgr => new Tmpfs(devMgr) });
-        FileSystemRegistry.TryRegister(new FileSystemType { Name = "devtmpfs", Factory = devMgr => new Tmpfs(devMgr) });
         FileSystemRegistry.TryRegister(new FileSystemType
-            { Name = "overlay", Factory = devMgr => new OverlayFileSystem(devMgr) });
+        {
+            Name = "hostfs",
+            Factory = devMgr => new Hostfs(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new Hostfs(devMgr, memoryContext)
+        });
         FileSystemRegistry.TryRegister(new FileSystemType
-            { Name = "layerfs", Factory = devMgr => new LayerFileSystem(devMgr) });
+        {
+            Name = "tmpfs",
+            Factory = devMgr => new Tmpfs(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new Tmpfs(devMgr, memoryContext)
+        });
         FileSystemRegistry.TryRegister(new FileSystemType
-            { Name = "silkfs", Factory = devMgr => new SilkFileSystem(devMgr) });
+        {
+            Name = "devtmpfs",
+            Factory = devMgr => new Tmpfs(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new Tmpfs(devMgr, memoryContext)
+        });
+        FileSystemRegistry.TryRegister(new FileSystemType
+        {
+            Name = "overlay",
+            Factory = devMgr => new OverlayFileSystem(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new OverlayFileSystem(devMgr, memoryContext)
+        });
+        FileSystemRegistry.TryRegister(new FileSystemType
+        {
+            Name = "layerfs",
+            Factory = devMgr => new LayerFileSystem(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new LayerFileSystem(devMgr, memoryContext)
+        });
+        FileSystemRegistry.TryRegister(new FileSystemType
+        {
+            Name = "silkfs",
+            Factory = devMgr => new SilkFileSystem(devMgr),
+            FactoryWithContext = (devMgr, memoryContext) => new SilkFileSystem(devMgr, memoryContext)
+        });
         FileSystemRegistry.TryRegister(
-            new FileSystemType { Name = "proc", Factory = devMgr => new ProcFileSystem(devMgr) });
+            new FileSystemType
+            {
+                Name = "proc",
+                Factory = devMgr => new ProcFileSystem(devMgr),
+                FactoryWithContext = (devMgr, memoryContext) => new ProcFileSystem(devMgr, memoryContext)
+            });
 
         PtyManager = new PtyManager(Logger);
         var signalBroadcaster = new SignalBroadcasterImpl();
         _devptsFsType = CreateDevPtsFileSystemType(signalBroadcaster);
 
-        // Default memfd superblock
-        var tmpFsType = FileSystemRegistry.Get("tmpfs")!;
-        MemfdSuperBlock = tmpFsType.CreateFileSystem(DeviceNumbers).ReadSuper(tmpFsType, 0, "memfd", null);
-        MemfdSuperBlock.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        // Linux routes memfd, shared-anon and SysV SHM through a shared internal shmem mount.
+        MemfdSuperBlock = MemoryContext.GetOrCreateShmSuperBlock(DeviceNumbers);
 
         // Anonymous inode mount (like Linux's anon_inodefs)
         // Used for timerfd, eventfd, epoll, socket, etc.
@@ -100,9 +138,15 @@ public partial class SyscallManager
         PtyManager ptyManager,
         MountNamespace mountNamespace,
         SharedLoopbackNetNamespace? privateNetNamespace,
-        DeviceNumberManager deviceNumbers)
+        DeviceNumberManager deviceNumbers,
+        MemoryRuntimeContext memoryContext)
     {
+        ArgumentNullException.ThrowIfNull(mem);
+        ArgumentNullException.ThrowIfNull(memoryContext);
+        if (!ReferenceEquals(mem.MemoryContext, memoryContext))
+            throw new InvalidOperationException("SyscallManager clone must keep VMAManager and MemoryRuntimeContext aligned.");
         Mem = mem;
+        MemoryContext = memoryContext;
         _sharedFdTable = sharedFdTable;
         _sharedUnixSocketNamespace = sharedUnixSocketNamespace;
         DeviceNumbers = deviceNumbers;
@@ -139,6 +183,7 @@ public partial class SyscallManager
     public Engine CurrentSyscallEngine { get; set; } = null!;
     internal FiberTask? CurrentTask => CurrentSyscallEngine.Owner as FiberTask;
     internal Process? CurrentProcess => CurrentTask?.Process;
+    internal MemoryRuntimeContext MemoryContext { get; }
 
     public VMAManager Mem { get; set; }
 
@@ -274,15 +319,13 @@ public partial class SyscallManager
 
     public void MountRoot(SuperBlock sb, RootMountOptions? options = null)
     {
-        sb.MemoryContext = CurrentSyscallEngine.MemoryContext;
         MountRoot(CreateRootMount(sb, options));
     }
 
     public void MountRootHostfs(string hostPath, string options = "rw,relatime")
     {
         var hostFsType = FileSystemRegistry.Get("hostfs")!;
-        var sb = hostFsType.CreateFileSystem(DeviceNumbers).ReadSuper(hostFsType, 0, hostPath, options);
-        sb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        var sb = hostFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(hostFsType, 0, hostPath, options);
         MountRoot(sb, new RootMountOptions
         {
             Source = hostPath,
@@ -301,8 +344,7 @@ public partial class SyscallManager
         string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work")
     {
         var hostFsType = FileSystemRegistry.Get("hostfs")!;
-        var lowerSb = hostFsType.CreateFileSystem(DeviceNumbers).ReadSuper(hostFsType, 0, hostRoot, null);
-        lowerSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        var lowerSb = hostFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(hostFsType, 0, hostRoot, null);
         MountRootOverlayWithLower(lowerSb, upperFsType, upperSource, options);
     }
 
@@ -312,13 +354,11 @@ public partial class SyscallManager
         var upperType = FileSystemRegistry.Get(upperFsType) ??
                         throw new Exception($"Upper filesystem not registered: {upperFsType}");
         var overlayFsType = FileSystemRegistry.Get("overlay")!;
-        var upperSb = upperType.CreateFileSystem(DeviceNumbers).ReadSuper(upperType, 0, upperSource, null);
-        upperSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, null);
 
         var overlayOptions = new OverlayMountOptions { Lower = lowerSb, Upper = upperSb };
-        var overlaySb = overlayFsType.CreateFileSystem(DeviceNumbers)
+        var overlaySb = overlayFsType.CreateFileSystem(DeviceNumbers, MemoryContext)
             .ReadSuper(overlayFsType, 0, "root_overlay", overlayOptions);
-        overlaySb.MemoryContext = CurrentSyscallEngine.MemoryContext;
 
         MountRoot(overlaySb, new RootMountOptions
         {
@@ -330,10 +370,9 @@ public partial class SyscallManager
 
     public void MountStandardDev(TtyDiscipline? tty = null, bool ensureMountPoint = true)
     {
-        var devLoc = ensureMountPoint ? EnsureDirectory(Root, "dev") : PathWalk("/dev");
+        var devLoc = ensureMountPoint ? EnsureDirectory(Root, FsName.FromString("dev")) : PathWalk("/dev");
         var devFsType = FileSystemRegistry.Get("devtmpfs")!;
-        var devSb = devFsType.CreateFileSystem(DeviceNumbers).ReadSuper(devFsType, 0, "dev", null);
-        devSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        var devSb = devFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(devFsType, 0, "dev", null);
 
         if (devLoc.IsValid && devLoc.Dentry!.Inode?.Type == InodeType.Directory)
         {
@@ -354,10 +393,9 @@ public partial class SyscallManager
         var mountedDevLoc = PathWalk("/dev");
         if (mountedDevLoc.IsValid && mountedDevLoc.Dentry!.Inode?.Type == InodeType.Directory)
         {
-            var ptsLoc = EnsureDirectory(mountedDevLoc, "pts");
-            var devptsSb = _devptsFsType.CreateFileSystem(DeviceNumbers)
+            var ptsLoc = EnsureDirectory(mountedDevLoc, FsName.FromString("pts"));
+            var devptsSb = _devptsFsType.CreateFileSystem(DeviceNumbers, MemoryContext)
                 .ReadSuper(_devptsFsType, 0, "devpts", null);
-            devptsSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
             var devptsMount = CreateDetachedMount(devptsSb, "devpts", "devpts", 0, "gid=5,mode=620");
             var attachRc = AttachDetachedMount(devptsMount, ptsLoc);
             if (attachRc != 0)
@@ -374,18 +412,19 @@ public partial class SyscallManager
         return new FileSystemType
         {
             Name = "devpts",
-            Factory = devMgr => new DevPtsFileSystem(devMgr, PtyManager, signalBroadcaster, Logger)
+            Factory = devMgr => new DevPtsFileSystem(devMgr, PtyManager, signalBroadcaster, Logger),
+            FactoryWithContext = (devMgr, memoryContext) =>
+                new DevPtsFileSystem(devMgr, PtyManager, signalBroadcaster, Logger, memoryContext)
         };
     }
 
     public void MountStandardProc(bool ensureMountPoint = true)
     {
-        var procLoc = ensureMountPoint ? EnsureDirectory(Root, "proc") : PathWalk("/proc");
+        var procLoc = ensureMountPoint ? EnsureDirectory(Root, FsName.FromString("proc")) : PathWalk("/proc");
         if (procLoc.IsValid && procLoc.Dentry!.Inode?.Type == InodeType.Directory)
         {
             var procFsType = FileSystemRegistry.Get("proc")!;
-            var procSb = procFsType.CreateFileSystem(DeviceNumbers).ReadSuper(procFsType, 0, "proc", this);
-            procSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+            var procSb = procFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(procFsType, 0, "proc", this);
             var procMount = CreateDetachedMount(procSb, "proc", "proc", 0);
             var attachRc = AttachDetachedMount(procMount, procLoc);
             if (attachRc != 0)
@@ -400,14 +439,13 @@ public partial class SyscallManager
     public void MountStandardShm()
     {
         var tmpFsType = FileSystemRegistry.Get("tmpfs")!;
-        var shmSb = tmpFsType.CreateFileSystem(DeviceNumbers).ReadSuper(tmpFsType, 0, "shm", null);
-        shmSb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+        var shmSb = tmpFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(tmpFsType, 0, "shm", null);
 
         // Resolve through the mounted /dev to avoid creating shm under a detached devtmpfs root.
         var devLoc = PathWalk("/dev");
         if (devLoc.IsValid && devLoc.Dentry!.Inode?.Type == InodeType.Directory)
         {
-            var shmLoc = EnsureDirectory(devLoc, "shm");
+            var shmLoc = EnsureDirectory(devLoc, FsName.FromString("shm"));
             var shmMount = CreateDetachedMount(shmSb, "tmpfs", "tmpfs",
                 LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV);
             var attachRc = AttachDetachedMount(shmMount, shmLoc);
@@ -424,7 +462,7 @@ public partial class SyscallManager
 
     public void CreateStandardTmp(bool ensureMountPoint = true)
     {
-        if (ensureMountPoint) EnsureDirectory(Root, "tmp");
+        if (ensureMountPoint) EnsureDirectory(Root, FsName.FromString("tmp"));
     }
 
     internal void SetupVDSO()
@@ -461,7 +499,7 @@ public partial class SyscallManager
             SigReturnAddr, RtSigReturnAddr);
     }
 
-    private static PathLocation EnsureDirectory(PathLocation parent, string name)
+    private static PathLocation EnsureDirectory(PathLocation parent, FsName name)
     {
         var parentDentry = parent.Dentry!;
 
@@ -474,20 +512,21 @@ public partial class SyscallManager
             var mkdirRc = parentDentry.Inode.Mkdir(dentry, 0x1FF, 0, 0); // 777
             if (mkdirRc < 0)
             {
-                Logger.LogWarning("Failed to create directory {Name}: rc={Rc}", name, mkdirRc);
-                throw new IOException($"Failed to create directory {name}: rc={mkdirRc}");
+                var nameText = name.ToDebugString();
+                Logger.LogWarning("Failed to create directory {Name}: rc={Rc}", nameText, mkdirRc);
+                throw new IOException($"Failed to create directory {nameText}: rc={mkdirRc}");
             }
         }
         else if (dentry.Inode?.Type != InodeType.Directory)
         {
-            throw new Exception($"Path /{name} exists but is not a directory");
+            throw new Exception($"Path /{name.ToDebugString()} exists but is not a directory");
         }
 
         parentDentry.CacheChild(dentry, "SyscallManager.EnsureDirectory");
         return new PathLocation(dentry, parent.Mount);
     }
 
-    private static Dentry EnsureFileMountPoint(PathLocation parent, string name)
+    private static Dentry EnsureFileMountPoint(PathLocation parent, FsName name)
     {
         var parentDentry = parent.Dentry!;
 
@@ -505,16 +544,48 @@ public partial class SyscallManager
             var createRc = parentDentry.Inode.Create(dentry, 0x1FF, 0, 0); // 777
             if (createRc < 0)
             {
-                Logger.LogWarning("Failed to create file mount point {Name}: rc={Rc}", name, createRc);
+                Logger.LogWarning("Failed to create file mount point {Name}: rc={Rc}", name.ToDebugString(), createRc);
                 dentry.Instantiate(new PlaceholderInode(parentDentry.SuperBlock));
             }
         }
         else if (dentry.Inode?.Type != InodeType.File)
         {
-            throw new Exception($"Path /{name} exists but is not a file");
+            throw new Exception($"Path /{name.ToDebugString()} exists but is not a file");
         }
 
         parentDentry.CacheChild(dentry, "SyscallManager.EnsureFileMountPoint");
+        return dentry;
+    }
+
+    private static Dentry EnsureRegularFile(PathLocation parent, FsName name, int mode)
+    {
+        var parentDentry = parent.Dentry!;
+
+        if (parentDentry.TryGetCachedChild(name, out var cachedDentry))
+        {
+            if (cachedDentry.Inode?.Type != InodeType.File)
+                throw new Exception($"Path /{name} exists but is not a file");
+            return cachedDentry;
+        }
+
+        var dentry = parentDentry.Inode!.Lookup(name);
+        if (dentry == null)
+        {
+            dentry = new Dentry(name, null, parentDentry, parentDentry.SuperBlock);
+            var createRc = parentDentry.Inode.Create(dentry, mode, 0, 0);
+            if (createRc < 0)
+            {
+                var nameText = name.ToDebugString();
+                Logger.LogWarning("Failed to create file {Name}: rc={Rc}", nameText, createRc);
+                throw new IOException($"Failed to create file {nameText}: rc={createRc}");
+            }
+        }
+        else if (dentry.Inode?.Type != InodeType.File)
+        {
+            throw new Exception($"Path /{name.ToDebugString()} exists but is not a file");
+        }
+
+        parentDentry.CacheChild(dentry, "SyscallManager.EnsureRegularFile");
         return dentry;
     }
 
@@ -524,9 +595,9 @@ public partial class SyscallManager
         if (parts.Length == 0) throw new ArgumentException("Cannot mount at root");
 
         var current = Root;
-        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, parts[i]);
+        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, FsName.FromString(parts[i]));
 
-        var name = parts[^1];
+        var name = FsName.FromString(parts[^1]);
         var isFile = File.Exists(hostPath);
         var isDir = Directory.Exists(hostPath);
 
@@ -555,9 +626,9 @@ public partial class SyscallManager
         try
         {
             if (!current.Dentry!.TryGetCachedChild(name, out var mountPoint))
-                throw new IOException($"Mount point not found after ensure: {name}");
+                throw new IOException($"Mount point not found after ensure: {name.ToDebugString()}");
             var targetLoc = new PathLocation(mountPoint, current.Mount);
-            var attachRc = AttachDetachedMount(mountHandle.Mount, targetLoc);
+            var attachRc = AttachDetachedMount(mountHandle.Mount!, targetLoc);
             if (attachRc != 0)
                 throw new IOException($"Failed to attach detached hostfs mount: rc={attachRc}");
         }
@@ -574,9 +645,9 @@ public partial class SyscallManager
         if (parts.Length == 0) throw new ArgumentException("Cannot mount at root");
 
         var current = Root;
-        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, parts[i]);
+        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, FsName.FromString(parts[i]));
 
-        var name = parts[^1];
+        var name = FsName.FromString(parts[^1]);
         EnsureFileMountPoint(current, name);
 
         var fsCtx = new FsContextFile(AnonMount.Root, AnonMount, "tmpfs");
@@ -591,7 +662,7 @@ public partial class SyscallManager
         if (resolveRc != 0 || sb == null || string.IsNullOrEmpty(mountSource) || string.IsNullOrEmpty(fsTypeName))
             throw new IOException($"Failed to resolve fs context: rc={resolveRc}");
 
-        var fileDentry = new Dentry(sourceName, null, sb.Root, sb);
+        var fileDentry = new Dentry(FsName.FromString(sourceName), null, sb.Root, sb);
         var createRc = sb.Root.Inode!.Create(fileDentry, 0x1A4, 0, 0); // 0644
         if (createRc < 0)
             throw new IOException($"Failed to create detached tmpfs file inode: rc={createRc}");
@@ -620,15 +691,153 @@ public partial class SyscallManager
         try
         {
             if (!current.Dentry!.TryGetCachedChild(name, out var mountPoint))
-                throw new IOException($"Mount point not found after ensure: {name}");
+                throw new IOException($"Mount point not found after ensure: {name.ToDebugString()}");
             var targetLoc = new PathLocation(mountPoint, current.Mount);
-            var attachRc = AttachDetachedMount(mountHandle.Mount, targetLoc);
+            var attachRc = AttachDetachedMount(mountHandle.Mount!, targetLoc);
             if (attachRc != 0) throw new IOException($"Failed to attach detached tmpfs mount: rc={attachRc}");
-            PinContainerMount(mountHandle.Mount);
+            PinContainerMount(mountHandle.Mount!);
         }
         finally
         {
             mountHandle.Close();
+        }
+    }
+
+    public Mount CreateDetachedTmpfsMount(string sourceName, bool readOnly = false)
+    {
+        var fsCtx = new FsContextFile(AnonMount.Root, AnonMount, "tmpfs");
+        fsCtx.SetString("source", $"detached:{sourceName}");
+        fsCtx.SetFlag("nosuid");
+        fsCtx.SetFlag("nodev");
+        if (readOnly)
+            fsCtx.SetFlag("ro");
+        else
+            fsCtx.SetFlag("rw");
+        fsCtx.State = FsContextState.Created;
+
+        var mountRc = CreateDetachedMountFromFsContext(fsCtx, 0, out var detachedMount);
+        if (mountRc != 0 || detachedMount == null)
+            throw new IOException($"Failed to create detached tmpfs mount: rc={mountRc}");
+
+        return detachedMount;
+    }
+
+    public void WriteFileInDetachedMount(Mount sourceMount, string relativePath, ReadOnlySpan<byte> content,
+        int mode = 0x1A4)
+    {
+        relativePath = relativePath.Trim('/');
+        var parts = relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) throw new ArgumentException("Cannot write detached mount root", nameof(relativePath));
+
+        var current = new PathLocation(sourceMount.Root, sourceMount);
+        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, FsName.FromString(parts[i]));
+
+        var name = FsName.FromString(parts[^1]);
+        EnsureRegularFile(current, name, mode);
+
+        var loc = PathWalkWithFlags(relativePath, new PathLocation(sourceMount.Root, sourceMount),
+            LookupFlags.FollowSymlink);
+        if (!loc.IsValid || loc.Dentry?.Inode?.Type != InodeType.File)
+            throw new IOException($"Detached mount file path not found after ensure: {relativePath}");
+
+        var file = new LinuxFile(loc.Dentry, FileFlags.O_WRONLY, sourceMount);
+        try
+        {
+            var truncateRc = file.OpenedInode!.Truncate(0);
+            if (truncateRc < 0)
+                throw new IOException($"Failed to truncate detached mount file {relativePath}: rc={truncateRc}");
+
+            if (!content.IsEmpty)
+            {
+                var writeRc = file.OpenedInode.WriteFromHost(null, file, content, 0);
+                if (writeRc < 0)
+                    throw new IOException($"Failed to write detached mount file {relativePath}: rc={writeRc}");
+                if (writeRc != content.Length)
+                    throw new IOException(
+                        $"Short write while writing detached mount file {relativePath}: expected={content.Length} actual={writeRc}");
+            }
+        }
+        finally
+        {
+            file.Close();
+        }
+    }
+
+    public void BindMountSubtree(Mount sourceMount, string relativePath, string guestPath, bool readOnly = false)
+    {
+        relativePath = relativePath.Trim('/');
+        var srcLoc = PathWalkWithFlags(relativePath, new PathLocation(sourceMount.Root, sourceMount),
+            LookupFlags.FollowSymlink);
+        if (!srcLoc.IsValid || srcLoc.Dentry?.Inode == null)
+            throw new FileNotFoundException("Detached mount source path not found", relativePath);
+
+        var parts = guestPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) throw new ArgumentException("Cannot mount at root", nameof(guestPath));
+
+        var current = Root;
+        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, FsName.FromString(parts[i]));
+
+        var name = FsName.FromString(parts[^1]);
+        if (srcLoc.Dentry.Inode.Type == InodeType.Directory)
+            EnsureDirectory(current, name);
+        else
+            EnsureFileMountPoint(current, name);
+
+        var bindMount = sourceMount.Clone(srcLoc.Dentry);
+        bindMount.Source = string.IsNullOrWhiteSpace(relativePath)
+            ? sourceMount.Source
+            : $"{sourceMount.Source}:{relativePath}";
+        bindMount.FsType = "none";
+        bindMount.Flags = sourceMount.Flags & (LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV |
+                                               LinuxConstants.MS_NOEXEC);
+        if (readOnly)
+            bindMount.Flags |= LinuxConstants.MS_RDONLY;
+        bindMount.Options = BuildMountOptions(bindMount.Flags);
+
+        if (!current.Dentry!.TryGetCachedChild(name, out var mountPoint))
+            throw new IOException($"Mount point not found after ensure: {name.ToDebugString()}");
+
+        var targetLoc = new PathLocation(mountPoint, current.Mount);
+        var attachRc = AttachDetachedMount(bindMount, targetLoc);
+        if (attachRc != 0)
+            throw new IOException($"Failed to attach bind mount for {relativePath} -> {guestPath}: rc={attachRc}");
+    }
+
+    public void WriteGuestFile(string guestPath, ReadOnlySpan<byte> content, int mode = 0x1A4)
+    {
+        var parts = guestPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) throw new ArgumentException("Cannot write root");
+
+        var current = Root;
+        for (var i = 0; i < parts.Length - 1; i++) current = EnsureDirectory(current, FsName.FromString(parts[i]));
+
+        var name = FsName.FromString(parts[^1]);
+        EnsureRegularFile(current, name, mode);
+
+        var loc = PathWalk(guestPath);
+        if (!loc.IsValid || loc.Dentry?.Inode?.Type != InodeType.File || loc.Mount == null)
+            throw new IOException($"Guest file path not found after ensure: {guestPath}");
+
+        var file = new LinuxFile(loc.Dentry, FileFlags.O_WRONLY, loc.Mount);
+        try
+        {
+            var truncateRc = file.OpenedInode!.Truncate(0);
+            if (truncateRc < 0)
+                throw new IOException($"Failed to truncate guest file {guestPath}: rc={truncateRc}");
+
+            if (!content.IsEmpty)
+            {
+                var writeRc = file.OpenedInode.WriteFromHost(null, file, content, 0);
+                if (writeRc < 0)
+                    throw new IOException($"Failed to write guest file {guestPath}: rc={writeRc}");
+                if (writeRc != content.Length)
+                    throw new IOException(
+                        $"Short write while writing guest file {guestPath}: expected={content.Length} actual={writeRc}");
+            }
+        }
+        finally
+        {
+            file.Close();
         }
     }
 
@@ -754,9 +963,8 @@ public partial class SyscallManager
 
         try
         {
-            sb = fsType.CreateFileSystem(DeviceNumbers).ReadSuper(fsType, readSuperFlags, source!, readSuperData);
-            if (sb != null)
-                sb.MemoryContext = CurrentSyscallEngine.MemoryContext;
+            sb = fsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(fsType, readSuperFlags, source!,
+                readSuperData);
         }
         catch
         {
@@ -908,7 +1116,13 @@ public partial class SyscallManager
 
     public string GetAbsolutePath(PathLocation loc)
     {
-        var parts = new List<string>();
+        return FsEncoding.DecodeUtf8Lossy(GetAbsolutePathBytes(loc));
+    }
+
+    public byte[] GetAbsolutePathBytes(PathLocation loc)
+    {
+        var parts = new List<byte[]>();
+        var totalLength = 1;
         var current = loc.Dentry;
         var currentMount = loc.Mount;
 
@@ -924,14 +1138,34 @@ public partial class SyscallManager
                 continue;
             }
 
-            if (current.Name != "/") parts.Add(current.Name);
+            if (current.Name != "/")
+            {
+                var bytes = current.Name.Bytes.ToArray();
+                parts.Add(bytes);
+                totalLength += bytes.Length + 1;
+            }
 
             if (current.Parent == null || current.Parent == current) break;
             current = current.Parent;
         }
 
         parts.Reverse();
-        return "/" + string.Join("/", parts);
+        if (parts.Count == 0)
+            return [(byte)'/'];
+
+        var result = new byte[totalLength - 1];
+        var offset = 0;
+        result[offset++] = (byte)'/';
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var part = parts[i];
+            part.CopyTo(result, offset);
+            offset += part.Length;
+            if (i != parts.Count - 1)
+                result[offset++] = (byte)'/';
+        }
+
+        return result;
     }
 
     private void InitStdio(SuperBlock devSb, TtyDiscipline? tty)
@@ -939,15 +1173,15 @@ public partial class SyscallManager
         // 0: Stdin, 1: Stdout, 2: Stderr
         // Use AnonMount for console devices (they are not backed by a real filesystem)
         var stdinInode = new ConsoleInode(devSb, true, tty);
-        var stdinDentry = new Dentry("stdin", stdinInode, devSb.Root, devSb);
+        var stdinDentry = new Dentry(FsName.FromString("stdin"), stdinInode, devSb.Root, devSb);
         FDs[0] = new LinuxFile(stdinDentry, FileFlags.O_RDONLY, AnonMount);
 
         var stdoutInode = new ConsoleInode(devSb, false, tty);
-        var stdoutDentry = new Dentry("stdout", stdoutInode, devSb.Root, devSb);
+        var stdoutDentry = new Dentry(FsName.FromString("stdout"), stdoutInode, devSb.Root, devSb);
         FDs[1] = new LinuxFile(stdoutDentry, FileFlags.O_WRONLY, AnonMount);
 
         var stderrInode = new ConsoleInode(devSb, false, tty);
-        var stderrDentry = new Dentry("stderr", stderrInode, devSb.Root, devSb);
+        var stderrDentry = new Dentry(FsName.FromString("stderr"), stderrInode, devSb.Root, devSb);
         FDs[2] = new LinuxFile(stderrDentry, FileFlags.O_WRONLY, AnonMount);
 
         // Resolve the mounted /dev dentry (goes through OverlayFS -> mount -> devtmpfs root)
@@ -966,35 +1200,44 @@ public partial class SyscallManager
         // Create /dev/null
         var nullInode = new NullInode(devSb);
         nullInode.Rdev = 0x0103; // Major 1, Minor 3
-        var nullDentry = new Dentry("null", nullInode, devRoot, devSb);
+        var nullDentry = new Dentry(FsName.FromString("null"), nullInode, devRoot, devSb);
         RegisterDev("null", nullDentry);
 
         // Create /dev/ptmx (PTY multiplexer)
         var signalBroadcaster = new SignalBroadcasterImpl();
         var ptmxInode = new PtmxInode(devSb, PtyManager, signalBroadcaster, Logger);
         ptmxInode.Rdev = PtyManager.GetPtmxRdev();
-        var ptmxDentry = new Dentry("ptmx", ptmxInode, devRoot, devSb);
+        var ptmxDentry = new Dentry(FsName.FromString("ptmx"), ptmxInode, devRoot, devSb);
         RegisterDev("ptmx", ptmxDentry);
 
         // Create /dev/tty (dynamic controlling terminal for the calling process)
         var ttyInode = new ControllingTtyInode(devSb);
         ttyInode.Rdev = 0x0500; // TTY major 5, minor 0
-        var ttyDentry = new Dentry("tty", ttyInode, devRoot, devSb);
+        var ttyDentry = new Dentry(FsName.FromString("tty"), ttyInode, devRoot, devSb);
         RegisterDev("tty", ttyDentry);
 
         // Create /dev/urandom and /dev/random
         var randomInode = new RandomInode(devSb);
         randomInode.Rdev = 0x0109; // Major 1, Minor 9 (urandom)
-        var urandomDentry = new Dentry("urandom", randomInode, devRoot, devSb);
+        var urandomDentry = new Dentry(FsName.FromString("urandom"), randomInode, devRoot, devSb);
         RegisterDev("urandom", urandomDentry);
 
-        var randomDentry = new Dentry("random", randomInode, devRoot, devSb); // Reuse inode
+        var randomDentry = new Dentry(FsName.FromString("random"), randomInode, devRoot, devSb); // Reuse inode
         RegisterDev("random", randomDentry);
     }
 
     public void RegisterEngine(Engine engine)
     {
         engine.PageFaultResolver ??= (addr, isWrite) => Mem.HandleFault(addr, isWrite, engine);
+        try
+        {
+            Mem.BindOrAssertAddressSpaceHandle(engine);
+        }
+        catch (InvalidOperationException) when (engine.Owner == null && engine.CurrentMmuAttachmentCount == 1 &&
+                                                Mem.TryAttachEngineToBoundAddressSpace(engine))
+        {
+        }
+
         ProcessAddressSpaceSync.RegisterEngineAddressSpace(Mem, engine);
     }
 
@@ -1032,7 +1275,7 @@ public partial class SyscallManager
         var newSys = new SyscallManager(newMem, newSharedFdTable, _sharedUnixSocketNamespace.AddRef(), sharedFsState,
             Futex, SysVShm, SysVSem, BrkAddr, BrkBase,
             Strace, DevShmRoot, MemfdSuperBlock, AnonMount, Tty, PtyManager,
-            sharedNamespace, _privateNetNamespace?.AddRef(), DeviceNumbers)
+            sharedNamespace, _privateNetNamespace?.AddRef(), DeviceNumbers, MemoryContext)
         {
             NetworkMode = NetworkMode,
             CloneHandler = CloneHandler,
@@ -1075,7 +1318,7 @@ public partial class SyscallManager
 
             // Update current engine context (GIL ensures safety)
             CurrentSyscallEngine = engine;
-            GlobalAddressSpaceCacheManager.MaybeRunMaintenance(Mem, engine);
+            MemoryContext.AddressSpacePolicy.MaybeRunMaintenance(Mem, engine);
 
             // Get current FiberTask (New Model Only) via Engine.Owner
             var fiberTask = engine.Owner as FiberTask;
@@ -1231,17 +1474,6 @@ public partial class SyscallManager
         if (CurrentSyscallEngine is not null)
             UnregisterEngine(CurrentSyscallEngine);
 
-        // Release explicit container-owned mount pins (e.g. resolv.conf detached mount).
-        ReleaseContainerPins();
-        _privateNetNamespace?.Release();
-        _privateNetNamespace = null;
-
-        // Release this process' reference to the mount namespace.
-        // Mount detach/unmount is controlled by umount(2), not by process exit.
-        _mountNamespace.Put();
-
-        _sharedFsState.Release("close");
-
         if (_sharedFdTable.ReleaseRef())
         {
             foreach (var fd in FDs.Values)
@@ -1249,6 +1481,20 @@ public partial class SyscallManager
             FDs.Clear();
             FdCloseOnExecSet.Clear();
         }
+
+        // Release explicit container-owned mount pins (e.g. resolv.conf detached mount).
+        ReleaseContainerPins();
+        _privateNetNamespace?.Release();
+        _privateNetNamespace = null;
+
+        // Close FDs before dropping path and mount references.
+        // Device-backed files such as stdio on /dev do not own a mount ref directly,
+        // so their dentries/superblocks must stay alive until fd.Close() completes.
+        _sharedFsState.Release("close");
+
+        // Release this process' reference to the mount namespace.
+        // Mount detach/unmount is controlled by umount(2), not by process exit.
+        _mountNamespace.Put();
 
         if (_sharedUnixSocketNamespace.ReleaseRef())
             _sharedUnixSocketNamespace.Clear();

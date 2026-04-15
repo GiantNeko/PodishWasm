@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using Fiberish.Auth.Cred;
+using Fiberish.Auth.Permission;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
@@ -96,15 +97,37 @@ public partial class SyscallManager
 
     private static int ValidateCloneFlags(uint flags)
     {
+        var exitSignal = flags & 0xffu;
         var cloneVm = (flags & LinuxConstants.CLONE_VM) != 0;
         var cloneThread = (flags & LinuxConstants.CLONE_THREAD) != 0;
         var cloneSighand = (flags & LinuxConstants.CLONE_SIGHAND) != 0;
         var cloneVfork = (flags & LinuxConstants.CLONE_VFORK) != 0;
+        var supportedFlags = LinuxConstants.CLONE_VM |
+                             LinuxConstants.CLONE_FS |
+                             LinuxConstants.CLONE_FILES |
+                             LinuxConstants.CLONE_SIGHAND |
+                             LinuxConstants.CLONE_PTRACE |
+                             LinuxConstants.CLONE_VFORK |
+                             LinuxConstants.CLONE_THREAD |
+                             LinuxConstants.CLONE_SYSVSEM |
+                             LinuxConstants.CLONE_SETTLS |
+                             LinuxConstants.CLONE_PARENT_SETTID |
+                             LinuxConstants.CLONE_CHILD_CLEARTID |
+                             LinuxConstants.CLONE_DETACHED |
+                             LinuxConstants.CLONE_UNTRACED |
+                             LinuxConstants.CLONE_CHILD_SETTID;
+
+        if ((flags & ~(supportedFlags | exitSignal)) != 0)
+            return -(int)Errno.EINVAL;
 
         if (cloneThread && !cloneVm) return -(int)Errno.EINVAL;
         if (cloneSighand && !cloneVm) return -(int)Errno.EINVAL;
         if (cloneThread && !cloneSighand) return -(int)Errno.EINVAL;
         if (cloneVfork && !cloneVm) return -(int)Errno.EINVAL;
+
+        // CLONE_PTRACE / CLONE_UNTRACED are ptrace-facing hints; ptrace itself is not modeled,
+        // so we accept them as no-ops for compatibility. CLONE_DETACHED is obsolete and ignored
+        // on Linux as well.
 
         return 0;
     }
@@ -380,6 +403,39 @@ public partial class SyscallManager
         };
     }
 
+    internal static bool ShouldNotifyParentOfChildStateChange(Process? parentProc)
+    {
+        if (parentProc == null)
+            return true;
+
+        if (!parentProc.SignalActions.TryGetValue((int)Signal.SIGCHLD, out var action))
+            return true;
+
+        return (action.Flags & LinuxConstants.SA_NOCLDSTOP) == 0;
+    }
+
+    private static bool ShouldAutoReapExitedChild(Process? parentProc)
+    {
+        if (parentProc == null)
+            return false;
+
+        if (!parentProc.SignalActions.TryGetValue((int)Signal.SIGCHLD, out var action))
+            return false;
+
+        return action.Handler == 1 || (action.Flags & LinuxConstants.SA_NOCLDWAIT) != 0;
+    }
+
+    private static bool ShouldDeliverSigChldOnExit(Process? parentProc)
+    {
+        if (parentProc == null)
+            return false;
+
+        if (!parentProc.SignalActions.TryGetValue((int)Signal.SIGCHLD, out var action))
+            return true;
+
+        return action.Handler != 1;
+    }
+
     private static bool WriteSigInfo(Engine engine, uint addr, SigInfo info)
     {
         var buf = new byte[128];
@@ -408,8 +464,17 @@ public partial class SyscallManager
         var ppid = task.Process.PPID;
         if (ppid > 0)
         {
-            var parentTask = task.CommonKernel.GetTask(ppid);
-            if (parentTask != null) parentTask.CommonKernel.SignalProcess(parentTask.Process.TGID, (int)Signal.SIGCHLD);
+            var parentProc = task.CommonKernel.GetProcess(ppid);
+            if (ShouldDeliverSigChldOnExit(parentProc))
+                task.CommonKernel.SignalProcessInfo(ppid, (int)Signal.SIGCHLD, BuildSigchldInfoForExit(task.Process));
+
+            if (ShouldAutoReapExitedChild(parentProc))
+            {
+                _ = parentProc!.Children.Remove(task.Process.TGID);
+                task.Process.State = ProcessState.Dead;
+                task.CommonKernel.UnregisterProcess(task.Process.TGID);
+                task.CommonKernel.CleanupDeadProcess(task.Process);
+            }
         }
     }
 
@@ -457,11 +522,12 @@ public partial class SyscallManager
             "[SysExecve] engine==task.CPU? {Same}, engine.State=0x{EngState:x}, task.CPU.State=0x{CpuState:x}",
             ReferenceEquals(engine, task.CPU), engine.State, task.CPU.State);
 
-        var filename = ReadString(a1);
-        if (string.IsNullOrEmpty(filename)) return -(int)Errno.EFAULT;
+        var pathErr = ReadPathArgumentBytes(a1, out var filename);
+        if (pathErr != 0) return pathErr;
+        using var _ = filename;
 
         // Resolve path via VFS/Host
-        var (loc, guestPath) = ResolvePath(filename);
+        var (loc, guestPath) = ResolvePath(filename.UnsafeBuffer, filename.Length);
 
         if (!loc.IsValid)
         {
@@ -472,6 +538,14 @@ public partial class SyscallManager
 
         var dentry = loc.Dentry!;
         var mount = loc.Mount!;
+        if (dentry.Inode == null)
+            return -(int)Errno.ENOENT;
+        if (dentry.Inode is HostInode hostInode)
+            hostInode.RefreshProjectedMetadata(task.Process.EUID, task.Process.EGID);
+
+        var execAccessRc = DacPolicy.CheckPathAccess(task.Process, dentry.Inode, AccessMode.MayExec, true);
+        if (execAccessRc < 0)
+            return execAccessRc;
 
         // ── Shebang (#!) detection ───────────────────────────────────────────────
         // Linux binfmt_script: if the file starts with "#!", parse interpreter path
@@ -481,7 +555,7 @@ public partial class SyscallManager
         if (dentry.Inode != null)
         {
             // Use Inode.Read() so this works for any filesystem, not just HostInode
-            var tmpFile = new LinuxFile(dentry, FileFlags.O_RDONLY, mount);
+            using var tmpFile = new LinuxFile(dentry, FileFlags.O_RDONLY, mount);
             headerLen = dentry.Inode.ReadToHost(task, tmpFile, headerBuf.AsSpan(), 0);
             if (headerLen < 0) headerLen = 0;
         }
@@ -522,6 +596,14 @@ public partial class SyscallManager
 
             var interpDentry = interpLoc.Dentry!;
             var interpMount = interpLoc.Mount!;
+            if (interpDentry.Inode == null)
+                return -(int)Errno.ENOENT;
+            if (interpDentry.Inode is HostInode interpHostInode)
+                interpHostInode.RefreshProjectedMetadata(task.Process.EUID, task.Process.EGID);
+
+            var interpAccessRc = DacPolicy.CheckPathAccess(task.Process, interpDentry.Inode, AccessMode.MayExec, true);
+            if (interpAccessRc < 0)
+                return interpAccessRc;
 
             // Read original args (must be done BEFORE clearing memory)
             List<string> origArgs = [];
@@ -772,28 +854,140 @@ public partial class SyscallManager
         return task.Process.PGID;
     }
 
+    private async ValueTask<int> SysSetRlimit(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
+        if (!TryReadRlimit32(engine, a2, out var newLimit)) return -(int)Errno.EFAULT;
+        return ApplyResourceLimit(task.Process, (int)a1, newLimit);
+    }
+
+    private async ValueTask<int> SysGetRlimit(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
+        if (!task.Process.TryGetResourceLimit((int)a1, out var limit)) return -(int)Errno.EINVAL;
+        return WriteRlimit32(engine, a2, limit) ? 0 : -(int)Errno.EFAULT;
+    }
+
+    private async ValueTask<int> SysUGetRlimit(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        return await SysGetRlimit(engine, a1, a2, a3, a4, a5, a6);
+    }
+
     private async ValueTask<int> SysPrlimit64(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var pid = (int)a1;
+        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
+
+        var targetProcess = ResolvePrlimitTarget(task, (int)a1, out var targetError);
+        if (targetError != 0) return targetError;
+
         var resource = (int)a2;
         var newLimitPtr = a3;
         var oldLimitPtr = a4;
 
-        if (pid != 0 && (GetTID == null || pid != GetTID(engine))) return -(int)Errno.EPERM;
+        if (!targetProcess!.TryGetResourceLimit(resource, out var currentLimit)) return -(int)Errno.EINVAL;
+        if (oldLimitPtr != 0 && !WriteRlimit64(engine, oldLimitPtr, currentLimit)) return -(int)Errno.EFAULT;
 
-        if (oldLimitPtr != 0)
-        {
-            var buf = new byte[16];
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), 1024); // soft
-            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(8, 8), 4096); // hard
-            if (!engine.CopyToUser(oldLimitPtr, buf)) return -(int)Errno.EFAULT;
-        }
+        if (newLimitPtr == 0) return 0;
+        if (!TryReadRlimit64(engine, newLimitPtr, out var newLimit)) return -(int)Errno.EFAULT;
 
-        return 0;
+        return ApplyResourceLimit(targetProcess, resource, newLimit);
     }
 
     private ValueTask<int> SysMagicDebug(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         return ValueTask.FromResult(-(int)Errno.EPERM);
+    }
+
+    private static int ApplyResourceLimit(Process process, int resource, ResourceLimit newLimit)
+    {
+        if (!process.TryGetResourceLimit(resource, out var currentLimit)) return -(int)Errno.EINVAL;
+        if (newLimit.Soft > newLimit.Hard) return -(int)Errno.EINVAL;
+
+        // CAP_SYS_RESOURCE is not modeled; root can still raise hard limits.
+        if (process.EUID != 0 && newLimit.Hard > currentLimit.Hard) return -(int)Errno.EPERM;
+
+        return process.TrySetResourceLimit(resource, newLimit) ? 0 : -(int)Errno.EINVAL;
+    }
+
+    private static Process? ResolvePrlimitTarget(FiberTask task, int pid, out int error)
+    {
+        error = 0;
+        if (pid == 0 || pid == task.Process.TGID || pid == task.TID) return task.Process;
+
+        var target = task.CommonKernel.GetProcess(pid);
+        if (target == null)
+        {
+            error = -(int)Errno.ESRCH;
+            return null;
+        }
+
+        error = -(int)Errno.EPERM;
+        return null;
+    }
+
+    private static bool TryReadRlimit32(Engine engine, uint ptr, out ResourceLimit limit)
+    {
+        var buf = new byte[8];
+        if (!engine.CopyFromUser(ptr, buf))
+        {
+            limit = default;
+            return false;
+        }
+
+        limit = new ResourceLimit(ExpandLegacyRlimit(BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(0, 4))),
+            ExpandLegacyRlimit(BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(4, 4))));
+        return true;
+    }
+
+    private static bool TryReadRlimit64(Engine engine, uint ptr, out ResourceLimit limit)
+    {
+        var buf = new byte[16];
+        if (!engine.CopyFromUser(ptr, buf))
+        {
+            limit = default;
+            return false;
+        }
+
+        limit = new ResourceLimit(ExpandRlimit64(BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(0, 8))),
+            ExpandRlimit64(BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8))));
+        return true;
+    }
+
+    private static bool WriteRlimit32(Engine engine, uint ptr, ResourceLimit limit)
+    {
+        var buf = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), NarrowLegacyRlimit(limit.Soft));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), NarrowLegacyRlimit(limit.Hard));
+        return engine.CopyToUser(ptr, buf);
+    }
+
+    private static bool WriteRlimit64(Engine engine, uint ptr, ResourceLimit limit)
+    {
+        var buf = new byte[16];
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), NarrowRlimit64(limit.Soft));
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(8, 8), NarrowRlimit64(limit.Hard));
+        return engine.CopyToUser(ptr, buf);
+    }
+
+    private static ulong ExpandLegacyRlimit(uint value)
+    {
+        return value == LinuxConstants.RLIM32_INFINITY ? LinuxConstants.RLIM64_INFINITY : value;
+    }
+
+    private static ulong ExpandRlimit64(ulong value)
+    {
+        return value == LinuxConstants.RLIM64_INFINITY ? LinuxConstants.RLIM64_INFINITY : value;
+    }
+
+    private static uint NarrowLegacyRlimit(ulong value)
+    {
+        return value == LinuxConstants.RLIM64_INFINITY || value >= LinuxConstants.RLIM32_INFINITY
+            ? LinuxConstants.RLIM32_INFINITY
+            : (uint)value;
+    }
+
+    private static ulong NarrowRlimit64(ulong value)
+    {
+        return value == LinuxConstants.RLIM64_INFINITY ? LinuxConstants.RLIM64_INFINITY : value;
     }
 }

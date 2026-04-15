@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Memory;
@@ -28,6 +29,49 @@ public struct PathLocation
     public bool IsNull => Dentry == null;
 }
 
+public readonly record struct UserStringReadResult(string Value, int ErrorCode)
+{
+    public bool Success => ErrorCode == 0;
+}
+
+public struct RentedUserBytes : IDisposable
+{
+    private byte[]? _buffer;
+
+    public RentedUserBytes(byte[] rentedBuffer, int length)
+    {
+        _buffer = rentedBuffer;
+        Length = length;
+    }
+
+    public int Length { get; private set; }
+
+    public bool IsEmpty => Length == 0;
+
+    public bool IsAbsolute => Length > 0 && _buffer![0] == (byte)'/';
+
+    public byte this[int index] => _buffer![index];
+
+    public ReadOnlySpan<byte> Span => _buffer == null ? [] : _buffer.AsSpan(0, Length);
+
+    public byte[] UnsafeBuffer => _buffer ?? Array.Empty<byte>();
+
+    public byte[] ToArray()
+    {
+        return Span.ToArray();
+    }
+
+    public void Dispose()
+    {
+        if (_buffer == null)
+            return;
+
+        ArrayPool<byte>.Shared.Return(_buffer, clearArray: false);
+        _buffer = null;
+        Length = 0;
+    }
+}
+
 public partial class SyscallManager
 {
     // Lazy-initialized PathWalker instance
@@ -46,20 +90,101 @@ public partial class SyscallManager
 
     public string ReadString(uint addr)
     {
-        if (addr == 0) return "";
+        if (addr == 0)
+            return "";
 
-        var sb = new StringBuilder();
-        var current = addr;
-        var buf = new byte[1];
-        while (true)
+        const int maxLength = 4096;
+        var rented = ArrayPool<byte>.Shared.Rent(maxLength);
+        try
         {
-            if (!CurrentSyscallEngine.CopyFromUser(current++, buf)) break;
-            if (buf[0] == 0) break;
-            sb.Append((char)buf[0]);
-            if (sb.Length > 4096) break; // Safety limit
+            ReadNullTerminatedUserBytes(addr, rented.AsSpan(0, maxLength), out var length, out _);
+            return Encoding.UTF8.GetString(rented.AsSpan(0, length));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+        }
+    }
+
+    public UserStringReadResult ReadUserString(uint addr, int maxLength = LinuxConstants.PathMax)
+    {
+        if (addr == 0)
+            return new UserStringReadResult("", -(int)Errno.EFAULT);
+        if (maxLength <= 0)
+            return new UserStringReadResult("", -(int)Errno.ENAMETOOLONG);
+
+        var rented = ArrayPool<byte>.Shared.Rent(maxLength);
+        try
+        {
+            // Syscall argument reads should fault in guest pages when the address is valid
+            // but currently unmapped into the host MMU, e.g. string literals in file-backed
+            // mappings. Using CopyFromUser here preserves the existing prefault behavior.
+            var success = ReadNullTerminatedUserBytes(addr, rented.AsSpan(0, maxLength), out var length,
+                out var terminated);
+            if (!success)
+                return new UserStringReadResult("", -(int)Errno.EFAULT);
+            if (!terminated)
+                return new UserStringReadResult("", -(int)Errno.ENAMETOOLONG);
+
+            return new UserStringReadResult(Encoding.UTF8.GetString(rented.AsSpan(0, length)), 0);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+        }
+    }
+
+    public int ReadUserBytes(uint addr, out RentedUserBytes value, int maxLength = LinuxConstants.PathMax)
+    {
+        value = default;
+        if (addr == 0)
+            return -(int)Errno.EFAULT;
+        if (maxLength <= 0)
+            return -(int)Errno.ENAMETOOLONG;
+
+        var rented = ArrayPool<byte>.Shared.Rent(maxLength);
+        var success = false;
+        var handedOff = false;
+        try
+        {
+            success = ReadNullTerminatedUserBytes(addr, rented.AsSpan(0, maxLength), out var length, out var terminated);
+            if (!success)
+                return -(int)Errno.EFAULT;
+            if (!terminated)
+                return -(int)Errno.ENAMETOOLONG;
+
+            value = new RentedUserBytes(rented, length);
+            handedOff = true;
+            return 0;
+        }
+        finally
+        {
+            if (!handedOff)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+        }
+    }
+
+    public int ReadPathArgument(uint addr, out string path, bool allowEmpty = false)
+    {
+        var result = ReadUserString(addr);
+        path = result.Success ? result.Value : "";
+        if (!result.Success) return result.ErrorCode;
+        if (!allowEmpty && path.Length == 0) return -(int)Errno.ENOENT;
+        return 0;
+    }
+
+    public int ReadPathArgumentBytes(uint addr, out RentedUserBytes path, bool allowEmpty = false)
+    {
+        var rc = ReadUserBytes(addr, out path);
+        if (rc != 0)
+            return rc;
+        if (!allowEmpty && path.IsEmpty)
+        {
+            path.Dispose();
+            return -(int)Errno.ENOENT;
         }
 
-        return sb.ToString();
+        return 0;
     }
 
     /// <summary>
@@ -86,6 +211,35 @@ public partial class SyscallManager
     public PathLocation PathWalkWithFlags(string path, LookupFlags flags)
     {
         return PathWalker.PathWalk(path, flags);
+    }
+
+    private bool ReadNullTerminatedUserBytes(uint addr, Span<byte> destination, out int length, out bool terminated)
+    {
+        length = 0;
+        terminated = false;
+        var current = addr;
+
+        while (length < destination.Length)
+        {
+            var chunkLength = Math.Min(destination.Length - length,
+                LinuxConstants.PageSize - (int)(current & (LinuxConstants.PageSize - 1)));
+            var chunk = destination.Slice(length, chunkLength);
+            if (!CurrentSyscallEngine.CopyFromUser(current, chunk))
+                return false;
+
+            var nulIndex = chunk.IndexOf((byte)0);
+            if (nulIndex >= 0)
+            {
+                length += nulIndex;
+                terminated = true;
+                return true;
+            }
+
+            length += chunkLength;
+            current += (uint)chunkLength;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -118,7 +272,7 @@ public partial class SyscallManager
     /// <param name="path">Path where file will be created</param>
     /// <param name="startAt">Optional starting location</param>
     /// <returns>Tuple of (parent location, filename, error code)</returns>
-    public (PathLocation parent, string name, int error) PathWalkForCreate(string path, PathLocation? startAt = null)
+    public (PathLocation parent, FsName name, int error) PathWalkForCreate(string path, PathLocation? startAt = null)
     {
         return PathWalker.PathWalkForCreate(path, startAt);
     }
@@ -188,6 +342,7 @@ public partial class SyscallManager
 
     public void CloseAllFileDescriptors()
     {
+        if (IsClosed) return;
         var fds = FDs.Keys.ToList();
         foreach (var fd in fds)
             FreeFD(fd);
@@ -280,6 +435,26 @@ public partial class SyscallManager
         }
     }
 
+    public (PathLocation loc, string guestPath) ResolvePath(byte[] pathBytes, int pathLength, bool isHostRelativeDefault = false)
+    {
+        string guestPath;
+        PathLocation loc;
+
+        if (pathBytes[0] == '/' || !isHostRelativeDefault)
+        {
+            // Absolute guest path OR relative guest path (not defaulting to host)
+            loc = PathWalker.PathWalk(pathBytes, pathLength);
+            if (loc.IsValid || !isHostRelativeDefault)
+            {
+                guestPath = FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength));
+                return (loc, guestPath);
+            }
+        }
+        
+        // Fall back to string implementation for host path resolution
+        return ResolvePath(FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), isHostRelativeDefault);
+    }
+
     public (PathLocation loc, string guestPath) ResolvePath(string path, bool isHostRelativeDefault = false)
     {
         string guestPath;
@@ -337,7 +512,11 @@ public partial class SyscallManager
         if (!loc.IsValid && hsb != null && File.Exists(hostPath))
             try
             {
-                var dentry = hsb.GetDentry(hostPath, Path.GetFileName(hostPath), null);
+                var fileName = Path.GetFileName(hostPath);
+                if (!HostSuperBlock.TryCreateFsNameFromHostName(fileName, out var dentryName))
+                    return (loc, guestPath);
+
+                var dentry = hsb.GetDentry(hostPath, dentryName, null);
                 // For hostfs bootstrap, we might not have a proper mount yet, but 
                 // typically this is used when Root is already set up.
                 loc = new PathLocation(dentry, Root.Mount);

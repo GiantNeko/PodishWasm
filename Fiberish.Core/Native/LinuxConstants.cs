@@ -28,6 +28,7 @@ public enum Errno
     ENFILE = 23, /* File table overflow */
     EMFILE = 24, /* Too many open files */
     ENOTTY = 25, /* Not a typewriter */
+    ENAMETOOLONG = 36, /* File name too long */
     ETXTBSY = 26, /* Text file busy */
     EFBIG = 27, /* File too large */
     ENOSPC = 28, /* No space left on device */
@@ -134,6 +135,9 @@ public static class LinuxConstants
     public const int PageSize = 4096;
     public const uint PageMask = 0xFFFFF000;
     public const uint PageOffsetMask = 0xFFF;
+    public const int PathMax = 4096;
+    public const int NameMax = 255;
+    public const int MaxSymlinkDepth = 40;
 
     // sigevent notify types
     public const int SIGEV_SIGNAL = 0;
@@ -150,6 +154,33 @@ public static class LinuxConstants
 
     // Simulate a 2G/2G split: user mappings stay in the low 2 GiB.
     public const uint TaskSize32 = 0x80000000;
+
+    // madvise behaviors
+    public const uint MADV_DONTNEED = 4;
+    public const uint MADV_DONTFORK = 10;
+    public const uint MADV_DOFORK = 11;
+
+    // rlimit resources
+    public const int RLIMIT_CPU = 0;
+    public const int RLIMIT_FSIZE = 1;
+    public const int RLIMIT_DATA = 2;
+    public const int RLIMIT_STACK = 3;
+    public const int RLIMIT_CORE = 4;
+    public const int RLIMIT_RSS = 5;
+    public const int RLIMIT_NPROC = 6;
+    public const int RLIMIT_NOFILE = 7;
+    public const int RLIMIT_MEMLOCK = 8;
+    public const int RLIMIT_AS = 9;
+    public const int RLIMIT_LOCKS = 10;
+    public const int RLIMIT_SIGPENDING = 11;
+    public const int RLIMIT_MSGQUEUE = 12;
+    public const int RLIMIT_NICE = 13;
+    public const int RLIMIT_RTPRIO = 14;
+    public const int RLIMIT_RTTIME = 15;
+    public const int RLIMIT_NLIMITS = 16;
+
+    public const uint RLIM32_INFINITY = 0xFFFFFFFF;
+    public const ulong RLIM64_INFINITY = ulong.MaxValue;
 
     // Auxv types
     public const uint AT_NULL = 0;
@@ -238,6 +269,22 @@ public static class LinuxConstants
 
     public const int FUTEX_PRIVATE_FLAG = 128;
     public const int FUTEX_CLOCK_REALTIME = 256;
+
+    public const uint FUTEX_BITSET_MATCH_ANY = 0xffffffff;
+
+    public const int FUTEX_OP_SET = 0;
+    public const int FUTEX_OP_ADD = 1;
+    public const int FUTEX_OP_OR = 2;
+    public const int FUTEX_OP_ANDN = 3;
+    public const int FUTEX_OP_XOR = 4;
+    public const int FUTEX_OP_OPARG_SHIFT = 8;
+
+    public const int FUTEX_OP_CMP_EQ = 0;
+    public const int FUTEX_OP_CMP_NE = 1;
+    public const int FUTEX_OP_CMP_LT = 2;
+    public const int FUTEX_OP_CMP_LE = 3;
+    public const int FUTEX_OP_CMP_GT = 4;
+    public const int FUTEX_OP_CMP_GE = 5;
 
     public const uint FUTEX_OWNER_DIED = 0x40000000;
     public const uint FUTEX_WAITERS = 0x80000000;
@@ -354,10 +401,39 @@ public static class LinuxConstants
     public const int EFD_SEMAPHORE = 1;
     public const int EFD_NONBLOCK = 2048; // 04000 octal
     public const int EFD_CLOEXEC = 524288; // 02000000 octal
+    public const int IN_NONBLOCK = 2048;
+    public const int IN_CLOEXEC = 524288;
     public const int TFD_NONBLOCK = 2048;
     public const int TFD_CLOEXEC = 524288;
     public const int SFD_NONBLOCK = 2048;
     public const int SFD_CLOEXEC = 524288;
+
+    // inotify events and flags
+    public const uint IN_ACCESS = 0x00000001;
+    public const uint IN_MODIFY = 0x00000002;
+    public const uint IN_ATTRIB = 0x00000004;
+    public const uint IN_CLOSE_WRITE = 0x00000008;
+    public const uint IN_CLOSE_NOWRITE = 0x00000010;
+    public const uint IN_OPEN = 0x00000020;
+    public const uint IN_MOVED_FROM = 0x00000040;
+    public const uint IN_MOVED_TO = 0x00000080;
+    public const uint IN_CREATE = 0x00000100;
+    public const uint IN_DELETE = 0x00000200;
+    public const uint IN_DELETE_SELF = 0x00000400;
+    public const uint IN_MOVE_SELF = 0x00000800;
+    public const uint IN_UNMOUNT = 0x00002000;
+    public const uint IN_Q_OVERFLOW = 0x00004000;
+    public const uint IN_IGNORED = 0x00008000;
+    public const uint IN_ONLYDIR = 0x01000000;
+    public const uint IN_DONT_FOLLOW = 0x02000000;
+    public const uint IN_EXCL_UNLINK = 0x04000000;
+    public const uint IN_MASK_CREATE = 0x10000000;
+    public const uint IN_MASK_ADD = 0x20000000;
+    public const uint IN_ISDIR = 0x40000000;
+    public const uint IN_ONESHOT = 0x80000000;
+    public const uint IN_ALL_EVENTS = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE |
+                                      IN_OPEN | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE |
+                                      IN_DELETE_SELF | IN_MOVE_SELF;
 
     // flock commands
     public const int LOCK_SH = 1;
@@ -488,10 +564,14 @@ public static class LinuxConstants
     public const int SO_RCVTIMEO = 20;
     public const int SO_SNDTIMEO = 21;
 
+    public const int SCHED_OTHER = 0;
+    public const int SCHED_FIFO = 1;
+    public const int SCHED_RR = 2;
+
     public const int TCP_NODELAY = 1;
-    public const int TCP_KEEPIDLE = 8;
-    public const int TCP_KEEPINTVL = 9;
-    public const int TCP_KEEPCNT = 10;
+    public const int TCP_KEEPIDLE = 4;
+    public const int TCP_KEEPINTVL = 5;
+    public const int TCP_KEEPCNT = 6;
 
     public const int IPV6_V6ONLY = 26;
     public const int MSG_MORE = 0x8000;

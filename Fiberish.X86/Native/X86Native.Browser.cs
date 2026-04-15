@@ -150,9 +150,13 @@ public unsafe partial class X86Native
     [SuppressGCTransition]
     public static partial int IsDirty(IntPtr state, uint addr);
 
-    [LibraryImport(LibName, EntryPoint = "X86_ResolvePtr")]
+    [LibraryImport(LibName, EntryPoint = "X86_ResolvePtrForRead")]
     [SuppressGCTransition]
-    public static partial void* ResolvePtr(IntPtr state, uint addr, int isWrite);
+    public static partial void* ResolvePtrForRead(IntPtr state, uint addr);
+
+    [LibraryImport(LibName, EntryPoint = "X86_ResolvePtrForWrite")]
+    [SuppressGCTransition]
+    public static partial void* ResolvePtrForWrite(IntPtr state, uint addr);
 
     [LibraryImport(LibName, EntryPoint = "X86_CollectMappedPages")]
     [SuppressGCTransition]
@@ -163,9 +167,9 @@ public unsafe partial class X86Native
     [SuppressGCTransition]
     public static partial void* AllocatePage(IntPtr state, uint addr, byte perms);
 
-    [LibraryImport(LibName, EntryPoint = "X86_MapExternalPage")]
+    [LibraryImport(LibName, EntryPoint = "X86_InternalMapManagedPage")]
     [SuppressGCTransition]
-    public static partial int MapExternalPage(IntPtr state, uint addr, void* externalPage, byte perms);
+    internal static partial int MapManagedPage(IntPtr state, uint addr, void* hostPage, byte perms);
 
     [LibraryImport(LibName, EntryPoint = "X86_MmuCreateEmpty")]
     [SuppressGCTransition]
@@ -212,6 +216,9 @@ public unsafe partial class X86Native
     [LibraryImport(LibName, EntryPoint = "X86_ResetCodeCacheByRange")]
     public static partial void ResetCodeCacheByRange(IntPtr state, uint addr, uint size);
 
+    [LibraryImport(LibName, EntryPoint = "X86_InvalidateCodeCacheHostPages")]
+    public static partial void InvalidateCodeCacheHostPages(IntPtr state, IntPtr* hostPages, nuint count);
+
     [LibraryImport(LibName, EntryPoint = "X86_ReprotectMappedRange")]
     [SuppressGCTransition]
     public static partial void ReprotectMappedRange(IntPtr state, uint addr, uint size, byte perms);
@@ -231,14 +238,6 @@ public unsafe partial class X86Native
     [SuppressGCTransition]
     public static partial nuint GetHandlerProfileStats(IntPtr state, HandlerProfileEntry* buffer, nuint maxCount);
 
-    [LibraryImport(LibName, EntryPoint = "X86_GetJccProfileCount")]
-    [SuppressGCTransition]
-    public static partial nuint GetJccProfileCount(IntPtr state);
-
-    [LibraryImport(LibName, EntryPoint = "X86_GetJccProfileStats")]
-    [SuppressGCTransition]
-    public static partial nuint GetJccProfileStats(IntPtr state, JccProfileEntry* buffer, nuint maxCount);
-
     [LibraryImport(LibName, EntryPoint = "X86_GetBlockStats")]
     [SuppressGCTransition]
     public static partial void GetBlockStats(IntPtr state, BlockStats* stats);
@@ -249,6 +248,28 @@ public unsafe partial class X86Native
 
     [LibraryImport(LibName, EntryPoint = "X86_GetBlockList")]
     public static partial int GetBlockList(IntPtr state, IntPtr* buffer, int maxCount);
+
+    [LibraryImport(LibName, EntryPoint = "X86_GetHandlerCount")]
+    [SuppressGCTransition]
+    public static partial int GetHandlerCount();
+
+    [LibraryImport(LibName, EntryPoint = "X86_GetHandlerId")]
+    [SuppressGCTransition]
+    public static partial int GetHandlerId(IntPtr handler);
+
+    [LibraryImport(LibName, EntryPoint = "X86_GetHandlerById")]
+    [SuppressGCTransition]
+    public static partial IntPtr GetHandlerById(int handlerId);
+
+    [LibraryImport(LibName, EntryPoint = "X86_GetHandlerSymbolById")]
+    [SuppressGCTransition]
+    private static partial IntPtr GetHandlerSymbolByIdUtf8(int handlerId);
+
+    public static string? GetHandlerSymbolById(int handlerId)
+    {
+        var symbolPtr = GetHandlerSymbolByIdUtf8(handlerId);
+        return symbolPtr == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(symbolPtr);
+    }
 
     [LibraryImport(LibName, EntryPoint = "X86_GetOpIdForHandler")]
     [SuppressGCTransition]
@@ -290,12 +311,11 @@ public unsafe partial class X86Native
         }
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    [StructLayout(LayoutKind.Sequential, Size = 48)]
     public struct BasicBlock
     {
         public BasicBlockChainPrefix chain;
         public IntPtr entry;
-        public IntPtr jit_code;
         public uint end_eip;
         public uint slot_count;
         public uint sentinel_slot_index;
@@ -338,16 +358,6 @@ public unsafe partial class X86Native
         public ulong ExecCount;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct JccProfileEntry
-    {
-        public IntPtr Handler;
-        public ulong Taken;
-        public ulong NotTaken;
-        public ulong CacheHit;
-        public ulong CacheMiss;
-    }
-
     public unsafe struct BlockStats
     {
         public ulong BlockCount;
@@ -363,9 +373,6 @@ public unsafe partial class X86Native
         public ulong BlockConcatRejectSizeLimit;
         public ulong BlockConcatRejectLoop;
         public ulong BlockConcatRejectTargetMissing;
-        public ulong JitCompileAttempts;
-        public ulong JitCompileSuccess;
-        public ulong JitCompileFailure;
     }
 }
 #endif

@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Fiberish.Core.Net;
 using Fiberish.Core;
+using Fiberish.Memory;
 using Fiberish.VFS;
 
 namespace Podish.Core;
@@ -20,6 +21,7 @@ namespace Podish.Core;
 [JsonSerializable(typeof(List<OciDescriptor>))]
 [JsonSerializable(typeof(OciManifest))]
 [JsonSerializable(typeof(OciImageConfig))]
+[JsonSerializable(typeof(OciImageRuntimeConfig))]
 [JsonSerializable(typeof(PublishedPortSpec))]
 [JsonSerializable(typeof(List<PublishedPortSpec>))]
 [JsonSerializable(typeof(TransportProtocol))]
@@ -29,9 +31,9 @@ namespace Podish.Core;
 [JsonSerializable(typeof(GuestStatsSummary))]
 [JsonSerializable(typeof(GuestStatsBlockStats))]
 [JsonSerializable(typeof(GuestStatsHandlerProfileEntry[]))]
-[JsonSerializable(typeof(GuestStatsJccProfileEntry[]))]
 [JsonSerializable(typeof(GuestStatsFiles))]
 [JsonSerializable(typeof(BlockStatsSnapshot))]
+[JsonSerializable(typeof(ImagePullProgressMessage))]
 internal partial class PodishJsonContext : JsonSerializerContext
 {
 }

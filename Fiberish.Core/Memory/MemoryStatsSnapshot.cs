@@ -37,36 +37,40 @@ public readonly record struct MemoryStatsSnapshot(
     int HostMappedWindowCount,
     int HostMappedGuestPageCount)
 {
-    private static readonly long ActiveThresholdTicks = TimeSpan.FromSeconds(30).Ticks;
+    private static readonly long ActiveThresholdTimestampDelta =
+        MonotonicTime.ToTimestampDelta(TimeSpan.FromSeconds(30));
 
-    public static MemoryStatsSnapshot Capture(SyscallManager? sm = null)
+    internal static MemoryStatsSnapshot CreateForRuntime(MemoryRuntimeContext memoryContext, SyscallManager? sm = null)
     {
-        var allocated = ExternalPageManager.GetAllocatedBytes();
-        var cache = GlobalAddressSpaceCacheManager.GetAddressSpaceStats();
-        var cacheStates = GlobalAddressSpaceCacheManager.GetAddressSpacePageStatesSnapshot();
+        ArgumentNullException.ThrowIfNull(memoryContext);
+
+        var cache = memoryContext.AddressSpacePolicy.GetAddressSpaceStats();
+        var cacheStates = memoryContext.AddressSpacePolicy.GetAddressSpacePageStatesSnapshot();
         var hostMapped = AggregateHostMappedCacheStats(sm);
         var cachedBytes = cache.TotalPages * LinuxConstants.PageSize;
+        var anonymousAllocated = memoryContext.GetAllocatedBytes();
+        var allocated = anonymousAllocated + cachedBytes;
         var dirtyBytes = cache.DirtyPages * LinuxConstants.PageSize;
         var reclaimable = cache.CleanPages * LinuxConstants.PageSize;
-        var nowTicks = DateTime.UtcNow.Ticks;
-        var processStats = AggregateProcessMemoryStats(sm, nowTicks);
+        var nowTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        var processStats = AggregateProcessMemoryStats(sm, nowTimestamp);
         var privateBreakdown = processStats.PrivateBreakdown;
         var anonymousZeroMappedBytes = processStats.AnonymousZeroMappedBytes;
         const long anonymousSharedMaterializedBytes = 0;
         var privateOverlayBytes = privateBreakdown.TotalAnon + privateBreakdown.TotalFilePrivate;
-        var anonBytes = Math.Max(0, allocated - cachedBytes) + anonymousSharedMaterializedBytes;
+        var anonBytes = anonymousAllocated + anonymousSharedMaterializedBytes;
         var shmemCacheBytes = cache.ShmemPages * LinuxConstants.PageSize;
         var writebackBytes = cache.WritebackPages * LinuxConstants.PageSize;
         var committedBytes = processStats.CommittedBytes;
         var sysvShmBytes = EstimateSysVShmBytes(sm);
         var shmemBytes = shmemCacheBytes + sysvShmBytes;
-        var (activeFile, inactiveFile, activeShmem, inactiveShmem) = SplitCacheByAge(cacheStates, nowTicks);
+        var (activeFile, inactiveFile, activeShmem, inactiveShmem) = SplitCacheByAge(cacheStates, nowTimestamp);
         var activeAnon = privateBreakdown.ActiveAnon + privateBreakdown.ActiveFilePrivate;
         var inactiveAnon = privateBreakdown.InactiveAnon + privateBreakdown.InactiveFilePrivate;
         var active = activeFile + activeShmem + activeAnon;
         var inactive = inactiveFile + inactiveShmem + inactiveAnon;
 
-        var quota = ExternalPageManager.MemoryQuotaBytes;
+        var quota = memoryContext.MemoryQuotaBytes;
         var total = quota > 0 ? quota : Math.Max(allocated, 256L * 1024 * 1024);
         var free = Math.Max(0, total - allocated);
         // Simplified MemAvailable heuristic: free + reclaimable cache - dirty/writeback pressure.
@@ -160,7 +164,7 @@ public readonly record struct MemoryStatsSnapshot(
     }
 
     private static (long ActiveFile, long InactiveFile, long ActiveShmem, long InactiveShmem) SplitCacheByAge(
-        IReadOnlyList<GlobalAddressSpaceCacheManager.AddressSpacePageState> cacheStates, long nowTicks)
+        IReadOnlyList<AddressSpacePolicy.AddressSpacePageState> cacheStates, long nowTimestamp)
     {
         long activeFile = 0;
         long inactiveFile = 0;
@@ -168,8 +172,8 @@ public readonly record struct MemoryStatsSnapshot(
         long inactiveShmem = 0;
         foreach (var state in cacheStates)
         {
-            var active = nowTicks - state.LastAccessTicks <= ActiveThresholdTicks;
-            if (state.Class == GlobalAddressSpaceCacheManager.AddressSpaceCacheClass.Shmem)
+            var active = nowTimestamp - state.LastAccessTimestamp <= ActiveThresholdTimestampDelta;
+            if (state.Class == AddressSpacePolicy.AddressSpaceCacheClass.Shmem)
             {
                 if (active) activeShmem += LinuxConstants.PageSize;
                 else inactiveShmem += LinuxConstants.PageSize;
@@ -184,7 +188,7 @@ public readonly record struct MemoryStatsSnapshot(
         return (activeFile, inactiveFile, activeShmem, inactiveShmem);
     }
 
-    private static ProcessMemoryStats AggregateProcessMemoryStats(SyscallManager? sm, long nowTicks)
+    private static ProcessMemoryStats AggregateProcessMemoryStats(SyscallManager? sm, long nowTimestamp)
     {
         var processes = ResolveProcesses(sm);
         if (processes.Count == 0) return default;
@@ -218,7 +222,7 @@ public readonly record struct MemoryStatsSnapshot(
                     var key = state.Ptr;
                     if (!seenPtrs.Add(key)) continue;
                     totalAnon += LinuxConstants.PageSize;
-                    if (nowTicks - state.LastAccessTicks <= ActiveThresholdTicks)
+                    if (nowTimestamp - state.LastAccessTimestamp <= ActiveThresholdTimestampDelta)
                         activeAnon += LinuxConstants.PageSize;
                     else inactiveAnon += LinuxConstants.PageSize;
                 }
@@ -232,7 +236,7 @@ public readonly record struct MemoryStatsSnapshot(
                 var key = state.Ptr;
                 if (!seenPtrs.Add(key)) continue;
                 totalFilePrivate += LinuxConstants.PageSize;
-                if (nowTicks - state.LastAccessTicks <= ActiveThresholdTicks)
+                if (nowTimestamp - state.LastAccessTimestamp <= ActiveThresholdTimestampDelta)
                     activeFilePrivate += LinuxConstants.PageSize;
                 else
                     inactiveFilePrivate += LinuxConstants.PageSize;

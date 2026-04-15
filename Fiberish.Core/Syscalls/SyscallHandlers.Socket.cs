@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
@@ -405,44 +406,87 @@ public partial class SyscallManager
 
         var file = GetFD(fd);
         if (file == null) return -(int)Errno.EBADF;
-        var buf = new byte[len];
 
         if (file.TryGetSocketDataOps(out var ops))
         {
-            var res = await ops.RecvFromAsync(file, task, buf, flags, len);
-            var bytes = res.BytesRead;
-            if (bytes < 0) return bytes;
+            if (file.TryGetSocketUserBufferOps(out var userOps))
+                return await FinalizeRecvFromResult(
+                    await userOps.RecvFromUserAsync(file, task, engine, bufPtr, flags, len),
+                    file,
+                    engine,
+                    srcAddrPtr,
+                    addrLenPtr);
 
-            if (bytes > 0)
-                if (!task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, bytes)))
-                {
-                    if (res.Fds != null)
-                        foreach (var f in res.Fds)
-                            f.Close();
-                    return -(int)Errno.EFAULT;
-                }
-
-            if (srcAddrPtr != 0 && addrLenPtr != 0)
+            byte[]? rented = null;
+            try
             {
-                var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
-                WriteAnySockaddr(engine, file, srcAddrPtr, addrLenPtr, addrRes);
+                rented = ArrayPool<byte>.Shared.Rent(len);
+                var res = await ops.RecvFromAsync(file, task, rented, flags, len);
+                return await FinalizeRecvFromResult(res, file, engine, srcAddrPtr, addrLenPtr, rented, bufPtr);
             }
-
-            if (res.Fds != null)
-                foreach (var f in res.Fds)
-                    f.Close();
-            return bytes;
+            finally
+            {
+                if (rented != null)
+                    ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
         if (file.OpenedInode is NetlinkRouteSocketInode netlinkInode)
         {
-            var bytes = await netlinkInode.RecvAsync(file, task, buf, flags, len);
-            if (bytes < 0) return bytes;
-            if (bytes > 0 && !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, bytes))) return -(int)Errno.EFAULT;
-            return bytes;
+            var buf = ArrayPool<byte>.Shared.Rent(len);
+            try
+            {
+                var bytes = await netlinkInode.RecvAsync(file, task, buf, flags, len);
+                if (bytes < 0) return bytes;
+                if (bytes > 0 && !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, bytes))) return -(int)Errno.EFAULT;
+                return bytes;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
         }
 
         return -(int)Errno.ENOTSOCK;
+
+        async ValueTask<int> FinalizeRecvFromResult(
+            RecvMessageResult res,
+            LinuxFile recvFile,
+            Engine recvEngine,
+            uint recvSrcAddrPtr,
+            uint recvAddrLenPtr,
+            byte[]? recvBuf = null,
+            uint recvBufPtr = 0)
+        {
+            var bytes = res.BytesRead;
+            if (bytes < 0)
+            {
+                CloseReceivedFiles(res.Fds);
+                return bytes;
+            }
+
+            if (recvBuf != null && bytes > 0 && !task.CPU.CopyToUser(recvBufPtr, recvBuf.AsSpan(0, bytes)))
+            {
+                CloseReceivedFiles(res.Fds);
+                return -(int)Errno.EFAULT;
+            }
+
+            if (recvSrcAddrPtr != 0 && recvAddrLenPtr != 0)
+            {
+                var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
+                WriteAnySockaddr(recvEngine, recvFile, recvSrcAddrPtr, recvAddrLenPtr, addrRes);
+            }
+
+            CloseReceivedFiles(res.Fds);
+            return bytes;
+        }
+
+        static void CloseReceivedFiles(List<LinuxFile>? fds)
+        {
+            if (fds == null) return;
+            foreach (var receivedFile in fds)
+                receivedFile.Close();
+        }
     }
 
     private async ValueTask<int> SysSendMsg(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -536,11 +580,12 @@ public partial class SyscallManager
 
             var outMsgFlags = 0;
 
-            if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 && msg.msg_controllen >= 16)
+            if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
+                msg.msg_controllen >= 16)
             {
                 var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
                 WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
-                    out bool truncated, cloexec);
+                    out var truncated, cloexec);
                 if (truncated)
                     outMsgFlags |= LinuxConstants.MSG_CTRUNC;
                 WriteBackMsgControllen(engine, msgPtr, outCtlLen);
@@ -553,6 +598,7 @@ public partial class SyscallManager
                     foreach (var f in res.Fds)
                         f.Close();
                 }
+
                 WriteBackMsgControllen(engine, msgPtr, 0);
             }
 
@@ -683,7 +729,8 @@ public partial class SyscallManager
         int addrLen)
     {
         if (addrPtr == 0) return (null, 0); // valid for some calls
-        if ((file.TryGetSocketEndpointOps(out var ops) && ops.SocketAddressFamily == System.Net.Sockets.AddressFamily.Unix) || 
+        if ((file.TryGetSocketEndpointOps(out var ops) &&
+             ops.SocketAddressFamily == AddressFamily.Unix) ||
             file.OpenedInode is NetlinkRouteSocketInode)
         {
             var res = ReadUnixSockaddr(engine, addrPtr, addrLen);
@@ -699,8 +746,9 @@ public partial class SyscallManager
         SocketAddressResult res)
     {
         if (addrPtr == 0 || addrLenPtr == 0) return;
-        if (res.UnixAddressRaw != null || 
-            (file.TryGetSocketEndpointOps(out var ops) && ops.SocketAddressFamily == System.Net.Sockets.AddressFamily.Unix) ||
+        if (res.UnixAddressRaw != null ||
+            (file.TryGetSocketEndpointOps(out var ops) &&
+             ops.SocketAddressFamily == AddressFamily.Unix) ||
             file.OpenedInode is NetlinkRouteSocketInode)
             WriteSockaddrUnix(engine, addrPtr, addrLenPtr, res.UnixAddressRaw);
         else if (res.EndPoint != null) WriteSockaddr(engine, addrPtr, addrLenPtr, res.EndPoint);
@@ -879,7 +927,7 @@ public partial class SyscallManager
             BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(4, 4), LinuxConstants.SOL_SOCKET);
             BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(8, 4), LinuxConstants.SCM_RIGHTS);
 
-            for (int i = 0; i < numFds; i++)
+            for (var i = 0; i < numFds; i++)
             {
                 var fd = AllocFD(fds[i]);
                 if (cloexec) SetFdCloseOnExec(fd, true);
@@ -894,8 +942,8 @@ public partial class SyscallManager
         if (credentials != null)
         {
             const int ucredSize = 12;
-            int reqLen = 12 + ucredSize;
-            int alignedReqLen = (reqLen + 3) & ~3;
+            var reqLen = 12 + ucredSize;
+            var alignedReqLen = (reqLen + 3) & ~3;
             if (writtenBytes + reqLen > controlLen)
             {
                 truncated = true;
@@ -904,7 +952,8 @@ public partial class SyscallManager
             {
                 BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 0, 4), reqLen);
                 BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 4, 4), LinuxConstants.SOL_SOCKET);
-                BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 8, 4), LinuxConstants.SCM_CREDENTIALS);
+                BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 8, 4),
+                    LinuxConstants.SCM_CREDENTIALS);
                 BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 12, 4), credentials.Pid);
                 BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 16, 4), credentials.Uid);
                 BinaryPrimitives.WriteInt32LittleEndian(cmRaw.AsSpan(writtenBytes + 20, 4), credentials.Gid);
@@ -972,7 +1021,7 @@ public partial class SyscallManager
         {
             SunPathRaw = canonicalRaw,
             IsAbstract = false,
-            Path = Encoding.UTF8.GetString(pathBytes)
+            PathBytes = pathBytes
         }, 0);
     }
 

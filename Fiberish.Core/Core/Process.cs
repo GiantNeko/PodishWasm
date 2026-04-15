@@ -1,4 +1,5 @@
 using System.Text;
+using Fiberish.Auth.Permission;
 using Fiberish.Core.Utils;
 using Fiberish.Core.VFS.TTY;
 using Fiberish.Loader;
@@ -33,6 +34,8 @@ public enum ProcessKind
     VirtualDaemon
 }
 
+public readonly record struct ResourceLimit(ulong Soft, ulong Hard);
+
 public class UTSNamespace
 {
     public string SysName { get; set; } = "Linux";
@@ -60,6 +63,7 @@ public class Process
 {
     public const int CapabilitySysAdmin = 21;
     private static readonly byte[] EmptyCmdline = [];
+    private static readonly ResourceLimit[] DefaultResourceLimits = CreateDefaultResourceLimits();
 
     // Event signaled when process state changes (exit, stop, continue)
     // Used by parent's wait4() to avoid busy-polling
@@ -67,15 +71,19 @@ public class Process
 
     public Process(int tgid, VMAManager mem, SyscallManager syscalls, UTSNamespace? uts = null)
     {
+        ArgumentNullException.ThrowIfNull(mem);
         TGID = tgid;
         Mem = mem;
         Syscalls = syscalls;
+        if (syscalls != null && !ReferenceEquals(mem.MemoryContext, syscalls.MemoryContext))
+            throw new InvalidOperationException("Process VMAManager and SyscallManager must share the same MemoryRuntimeContext.");
         UTS = uts ?? new UTSNamespace();
 
         // Default to root
         UID = GID = EUID = EGID = SUID = SGID = FSUID = FSGID = 0;
         // Minimal capability model: root starts with CAP_SYS_ADMIN effective+permitted.
         SetCapability(CapabilitySysAdmin, true, true, false);
+        ResourceLimits = (ResourceLimit[])DefaultResourceLimits.Clone();
     }
 
     public int TGID { get; set; }
@@ -135,6 +143,7 @@ public class Process
     public string[] CommandLineArguments { get; private set; } = [];
     public byte[] CommandLineRaw { get; private set; } = EmptyCmdline;
     public string Comm { get; private set; } = "process";
+    public ResourceLimit[] ResourceLimits { get; }
 
     public string Name
     {
@@ -287,11 +296,13 @@ public class Process
 
         for (var depth = 0; depth < maxShebangDepth; depth++)
         {
+            EnsureExecutableAccess(dentry, guestPath);
+
             var headerBuf = new byte[256];
             var headerLen = 0;
             if (dentry.Inode != null)
             {
-                var file = new LinuxFile(dentry, FileFlags.O_RDONLY, mount);
+                using var file = new LinuxFile(dentry, FileFlags.O_RDONLY, mount);
                 headerLen = dentry.Inode.ReadToHost(null, file, headerBuf.AsSpan(), 0);
                 if (headerLen < 0) headerLen = 0;
             }
@@ -337,6 +348,18 @@ public class Process
         throw new InvalidDataException($"Shebang recursion too deep for '{guestPath}'.");
     }
 
+    private void EnsureExecutableAccess(Dentry dentry, string guestPath)
+    {
+        if (dentry.Inode == null)
+            throw new FileNotFoundException($"Executable not found in VFS: {guestPath}");
+        if (dentry.Inode is HostInode hostInode)
+            hostInode.RefreshProjectedMetadata(EUID, EGID);
+
+        var accessRc = DacPolicy.CheckPathAccess(this, dentry.Inode, AccessMode.MayExec, true);
+        if (accessRc < 0)
+            throw new UnauthorizedAccessException($"Execute access denied for '{guestPath}'.");
+    }
+
     internal void Exec(Dentry dentry, string guestPath, string[] args, string[] envs, Mount mount)
     {
         var oldMem = Mem;
@@ -353,22 +376,19 @@ public class Process
         // This is critical for vfork+execve: the child may share the parent's VMAManager
         // via CLONE_VM. We must NOT clear the shared memory — instead, create a private
         // VMAManager for this process before proceeding.
-        var freshMem = new VMAManager(Mem.Backings);
+        var freshMem = new VMAManager(oldMem.MemoryContext);
+        if (hadSharedAddressSpace)
+            freshMem.BindAddressSpaceHandle(ProcessAddressSpaceHandle.DetachFromSharedEngine(oldEngine));
+        else
+            freshMem.BindAddressSpaceHandle(ProcessAddressSpaceHandle.CaptureAttachedEngine(oldEngine));
         Mem = freshMem;
         Syscalls.Mem = freshMem;
         ProcessAddressSpaceSync.RebindEngineAddressSpace(oldMem, freshMem, oldEngine);
         MemoryReleased = false;
         oldMem.ReleaseSharedRef(oldEngine);
 
-        // CLONE_VM/vfork case: this engine can still share the native MMU core with parent.
-        // Detach first so exec's ResetMemory + new mappings don't clobber the parent's live mappings.
-        if (hadSharedAddressSpace)
-        {
-            using var detachedSharedCore = Syscalls.CurrentSyscallEngine.DetachMmu();
-        }
-
-        // Clear old native MMU page tables + JIT cache.
-        // ResetAllCodeCache only clears JIT; ResetMemory also resets the native page directory
+        // Clear old native MMU page tables + translated block cache.
+        // ResetAllCodeCache only clears cached translated blocks; ResetMemory also resets the native page directory
         // so the new binary's pages are demand-faulted fresh (not stale from old image).
         Syscalls.CurrentSyscallEngine.ResetMemory();
 
@@ -405,6 +425,33 @@ public class Process
         Comm = src.Comm;
     }
 
+    public bool TryGetResourceLimit(int resource, out ResourceLimit limit)
+    {
+        if ((uint)resource >= (uint)ResourceLimits.Length)
+        {
+            limit = default;
+            return false;
+        }
+
+        limit = ResourceLimits[resource];
+        return true;
+    }
+
+    public bool TrySetResourceLimit(int resource, ResourceLimit limit)
+    {
+        if ((uint)resource >= (uint)ResourceLimits.Length || limit.Soft > limit.Hard)
+            return false;
+
+        ResourceLimits[resource] = limit;
+        return true;
+    }
+
+    public void CopyResourceLimitsFrom(Process src)
+    {
+        ArgumentNullException.ThrowIfNull(src);
+        Array.Copy(src.ResourceLimits, ResourceLimits, ResourceLimits.Length);
+    }
+
     private void UpdateProcessImage(string exe, string[] args)
     {
         ExecutablePath = exe;
@@ -422,5 +469,35 @@ public class Process
 
         var cmdline = string.Join('\0', args) + '\0';
         CommandLineRaw = Encoding.UTF8.GetBytes(cmdline);
+    }
+
+    private static ResourceLimit[] CreateDefaultResourceLimits()
+    {
+        var limits = new ResourceLimit[LinuxConstants.RLIMIT_NLIMITS];
+
+        var addressSpaceLimit = (ulong)LinuxConstants.TaskSize32;
+        limits[LinuxConstants.RLIMIT_CPU] = Unlimited();
+        limits[LinuxConstants.RLIMIT_FSIZE] = Unlimited();
+        limits[LinuxConstants.RLIMIT_DATA] = new ResourceLimit(addressSpaceLimit, addressSpaceLimit);
+        limits[LinuxConstants.RLIMIT_STACK] =
+            new ResourceLimit(8UL * 1024 * 1024, LinuxConstants.RLIM64_INFINITY);
+        limits[LinuxConstants.RLIMIT_CORE] = new ResourceLimit(0, 0);
+        limits[LinuxConstants.RLIMIT_RSS] = new ResourceLimit(addressSpaceLimit, addressSpaceLimit);
+        limits[LinuxConstants.RLIMIT_NPROC] = new ResourceLimit(1024, 1024);
+        limits[LinuxConstants.RLIMIT_NOFILE] = new ResourceLimit(1024, 4096);
+        limits[LinuxConstants.RLIMIT_MEMLOCK] = new ResourceLimit(64UL * 1024, 64UL * 1024);
+        limits[LinuxConstants.RLIMIT_AS] = new ResourceLimit(addressSpaceLimit, addressSpaceLimit);
+        limits[LinuxConstants.RLIMIT_LOCKS] = Unlimited();
+        limits[LinuxConstants.RLIMIT_SIGPENDING] = new ResourceLimit(1024, 1024);
+        limits[LinuxConstants.RLIMIT_MSGQUEUE] = new ResourceLimit(819_200, 819_200);
+        limits[LinuxConstants.RLIMIT_NICE] = new ResourceLimit(0, 0);
+        limits[LinuxConstants.RLIMIT_RTPRIO] = new ResourceLimit(0, 0);
+        limits[LinuxConstants.RLIMIT_RTTIME] = Unlimited();
+        return limits;
+
+        static ResourceLimit Unlimited()
+        {
+            return new ResourceLimit(LinuxConstants.RLIM64_INFINITY, LinuxConstants.RLIM64_INFINITY);
+        }
     }
 }

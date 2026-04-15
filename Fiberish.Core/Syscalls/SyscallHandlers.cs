@@ -115,6 +115,12 @@ public partial class SyscallManager
             case X86SyscallNumbers.getppid:
                 handled = true;
                 return SysGetPPid(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.setrlimit:
+                handled = true;
+                return SysSetRlimit(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.getrlimit:
+                handled = true;
+                return SysGetRlimit(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.setreuid:
                 handled = true;
                 return SysSetReUid(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -172,6 +178,9 @@ public partial class SyscallManager
             case X86SyscallNumbers.getresuid:
                 handled = true;
                 return SysGetResUid16(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.ugetrlimit:
+                handled = true;
+                return SysUGetRlimit(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.setresgid:
                 handled = true;
                 return SysSetResGid(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -298,6 +307,9 @@ public partial class SyscallManager
             case X86SyscallNumbers.times:
                 handled = true;
                 return SysTimes(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.getrusage:
+                handled = true;
+                return SysGetRusage(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.nice:
                 handled = true;
                 return SysNice(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -484,6 +496,9 @@ public partial class SyscallManager
             case X86SyscallNumbers.clock_gettime:
                 handled = true;
                 return SysClockGetTime(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.clock_getres:
+                handled = true;
+                return SysClockGetRes(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.gettimeofday:
                 handled = true;
                 return SysGetTimeOfDay(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -508,6 +523,12 @@ public partial class SyscallManager
             case X86SyscallNumbers.gettid:
                 handled = true;
                 return SysGettid(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.sched_getparam:
+                handled = true;
+                return SysSchedGetParam(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.sched_getscheduler:
+                handled = true;
+                return SysSchedGetScheduler(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.sched_getaffinity:
                 handled = true;
                 return SysSchedGetAffinity(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -667,6 +688,18 @@ public partial class SyscallManager
             case X86SyscallNumbers.signalfd4:
                 handled = true;
                 return SysSignalFd4(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.inotify_init:
+                handled = true;
+                return SysInotifyInit(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.inotify_add_watch:
+                handled = true;
+                return SysInotifyAddWatch(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.inotify_rm_watch:
+                handled = true;
+                return SysInotifyRmWatch(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.inotify_init1:
+                handled = true;
+                return SysInotifyInit1(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.fsync:
                 handled = true;
                 return SysFsync(engine, ebx, ecx, edx, esi, edi, ebp);
@@ -822,7 +855,7 @@ public partial class SyscallManager
                 return SysMagicDebug(engine, ebx, ecx, edx, esi, edi, ebp);
             default:
                 handled = false;
-                return new ValueTask<int>(0);
+                return new ValueTask<int>(-(int)Errno.ENOSYS);
         }
     }
 }

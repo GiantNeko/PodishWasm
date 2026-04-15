@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using Fiberish.Auth.Cred;
 using Fiberish.Core.Utils;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -65,15 +66,16 @@ public class FiberTask
     private int _faultDiagnosticsDepth;
     private bool _hasDeferredSignalMaskRestore;
     private bool _hasPendingAsyncSyscallCompletion;
+    private int _interactiveBurstBudget;
     private long _nextWaitTokenId;
     private int _pageFaultDepth;
     private Exception? _pendingAsyncSyscallError;
     private int _pendingAsyncSyscallResult;
-    private long _signalWaitId;
-    private ulong _signalWaitMask;
-    private SignalWaitKind _signalWaitKind;
 
     private bool _pendingFaultFromInterrupt;
+    private long _signalWaitId;
+    private SignalWaitKind _signalWaitKind;
+    private ulong _signalWaitMask;
     private KernelSyncContext? _synchronizationContext;
 
     public uint SyscallArg1;
@@ -95,6 +97,7 @@ public class FiberTask
         Process.Syscalls?.PtyManager.BindScheduler(kernel);
 
         CPU = cpu;
+        Process.Mem?.AddressSpaceHandle?.AttachEngine(CPU);
         CPU.Owner = this;
         AsyncScope = new FiberTaskAsyncScope(this);
 
@@ -179,13 +182,30 @@ public class FiberTask
     // Blocking Syscall Support
     public Func<ValueTask<int>>? PendingSyscall { get; set; }
     public Timer? BlockingTimer { get; set; }
+
+    public bool OwnsCPU { get; set; } = true;
     public event Action<int>? SignalPosted;
 
-    internal enum SignalWaitKind
+    internal bool HasInteractiveBurstBudget => Volatile.Read(ref _interactiveBurstBudget) > 0;
+
+    internal void SeedInteractiveBurst(int burstBudget)
     {
-        None,
-        WaitSet,
-        Interrupting
+        if (burstBudget <= 0)
+            return;
+
+        if (_interactiveBurstBudget < burstBudget)
+            _interactiveBurstBudget = burstBudget;
+    }
+
+    internal void ConsumeInteractiveBurstDispatch()
+    {
+        if (_interactiveBurstBudget > 0)
+            _interactiveBurstBudget--;
+    }
+
+    internal void ClearInteractiveBurst()
+    {
+        _interactiveBurstBudget = 0;
     }
 
     private TaskStateScope EnterTaskStateScope([CallerMemberName] string? caller = null)
@@ -243,7 +263,14 @@ public class FiberTask
                 $"status={Status}, mode={ExecutionMode}, exited={Exited}");
         if (Interlocked.Exchange(ref _engineDisposed, 1) != 0)
             return false;
-        CPU.Dispose();
+        if (OwnsCPU)
+        {
+            if (CommonKernel.Runtime?.EnableGuestStatsCollection == true)
+                CommonKernel.Runtime.RetiredEngines.Enqueue(CPU);
+            else
+                CPU.Dispose();
+        }
+
         return true;
     }
 
@@ -404,6 +431,7 @@ public class FiberTask
                 _signalWaitMask = 0;
                 _signalWaitKind = SignalWaitKind.None;
             }
+
             var reason = _activeWaitReason;
             _activeWaitContinuation = null;
             _activeWaitReason = WakeReason.None;
@@ -639,7 +667,11 @@ public class FiberTask
         SignalPosted?.Invoke(sig);
 
         var wokeActiveWait = false;
-        if (!isBlocked && !isIgnored) wokeActiveWait = TrySetActiveWaitReason(WakeReason.Signal);
+        if (!isBlocked && !isIgnored)
+        {
+            kernel?.NoteInteractiveWake(this);
+            wokeActiveWait = TrySetActiveWaitReason(WakeReason.Signal);
+        }
 
         if (!wokeActiveWait &&
             kernel != null &&
@@ -662,7 +694,11 @@ public class FiberTask
         SignalPosted?.Invoke(sig);
 
         var wokeActiveWait = false;
-        if (!isBlocked) wokeActiveWait = TrySetActiveWaitReason(WakeReason.Signal);
+        if (!isBlocked)
+        {
+            CommonKernel.NoteInteractiveWake(this);
+            wokeActiveWait = TrySetActiveWaitReason(WakeReason.Signal);
+        }
 
         if (!wokeActiveWait &&
             (Status == FiberTaskStatus.Waiting || Process.State == ProcessState.Stopped))
@@ -722,22 +758,37 @@ public class FiberTask
                 oldMask = SignalMask;
                 hasAction = Process.SignalActions.TryGetValue(i, out action);
 
-                // ATOMIC MASKING: Apply mask before delivering to guest
-                // This prevents reentrancy if another signal arrives during stack setup
-                if (hasAction && action.Handler > 1) // Not SIG_IGN (1) or SIG_DFL (0)
-                {
-                    var handlerMask = action.Mask;
-                    if ((action.Flags & LinuxConstants.SA_NODEFER) == 0) handlerMask |= mask;
-
-                    Logger.LogDebug("[ProcessPendingSignals] Setting SignalMask to {Mask} from {SignalMask}",
-                        SignalMask, SignalMask | handlerMask);
-                    SignalMask |= handlerMask;
-                }
+                // ATOMIC MASKING: Apply mask before delivering to guest.
+                // This prevents reentrancy if another signal arrives during stack setup,
+                // while still honoring SA_RESETHAND one-shot semantics.
+                if (hasAction)
+                    ApplySignalHandlerEntryStateUnsafe(i, action, mask, "ProcessPendingSignals");
             }
 
             DeliverSignal(i, action, hasAction, oldMask, dequeuedInfo);
             break; // Only one per slice
         }
+    }
+
+    private void ApplySignalHandlerEntryStateUnsafe(int sig, SigAction action, ulong signalBit, string source)
+    {
+        if (action.Handler <= 1) return;
+
+        if ((action.Flags & LinuxConstants.SA_RESETHAND) != 0)
+        {
+            Process.SignalActions.Remove(sig);
+            Logger.LogDebug("[{Source}] Reset disposition for signal {Sig} to SIG_DFL due to SA_RESETHAND",
+                source, sig);
+        }
+
+        var handlerMask = action.Mask;
+        var autoBlockSelf = (action.Flags & (LinuxConstants.SA_NODEFER | LinuxConstants.SA_RESETHAND)) == 0;
+        if (autoBlockSelf)
+            handlerMask |= signalBit;
+
+        Logger.LogDebug("[{Source}] Setting SignalMask to {Mask} from {SignalMask}",
+            source, SignalMask, SignalMask | handlerMask);
+        SignalMask |= handlerMask;
     }
 
     public bool HasUnblockedPendingSignal()
@@ -953,6 +1004,8 @@ public class FiberTask
                     AltStackSp, AltStackSize);
                 sp = AltStackSp + AltStackSize;
             }
+            // If SA_ONSTACK is requested but sigaltstack(2) has not installed an alternate
+            // stack, Linux falls back to the current user stack. Leaving sp unchanged matches that.
 
             // Return address (restorer or some trampoline)
             var retAddr = Process.Syscalls.RtSigReturnAddr;
@@ -1012,14 +1065,7 @@ public class FiberTask
                 : DequeueSignalUnsafe(sig);
             info = dequeued ?? new SigInfo { Signo = sig };
 
-            // Apply handler mask (same logic as ProcessPendingSignals)
-            if (action.Handler > 1)
-            {
-                var handlerMask = action.Mask;
-                if ((action.Flags & LinuxConstants.SA_NODEFER) == 0)
-                    handlerMask |= mask;
-                SignalMask |= handlerMask;
-            }
+            ApplySignalHandlerEntryStateUnsafe(sig, action, mask, "DeliverSignalForRestart");
         }
 
         DeliverSignal(sig, action, true, oldMask, info);
@@ -1111,7 +1157,15 @@ public class FiberTask
 
         // Wake up parent's wait4
         var ppid = Process.PPID;
-        if (ppid > 0) CommonKernel.SignalProcess(ppid, (int)Signal.SIGCHLD);
+        var parentProc = ppid > 0 ? CommonKernel.GetProcess(ppid) : null;
+        if (ppid > 0 && SyscallManager.ShouldNotifyParentOfChildStateChange(parentProc))
+            CommonKernel.SignalProcessInfo(ppid, (int)Signal.SIGCHLD, new SigInfo
+            {
+                Signo = (int)Signal.SIGCHLD,
+                Pid = Process.TGID,
+                Status = sig,
+                Code = 5 // CLD_STOPPED
+            });
     }
 
     private void ContinueBySignal()
@@ -1136,7 +1190,15 @@ public class FiberTask
         ExecutionMode = TaskExecutionMode.RunningGuest;
 
         var ppid = Process.PPID;
-        if (ppid > 0) CommonKernel.SignalProcess(ppid, (int)Signal.SIGCHLD);
+        var parentProc = ppid > 0 ? CommonKernel.GetProcess(ppid) : null;
+        if (ppid > 0 && SyscallManager.ShouldNotifyParentOfChildStateChange(parentProc))
+            CommonKernel.SignalProcessInfo(ppid, (int)Signal.SIGCHLD, new SigInfo
+            {
+                Signo = (int)Signal.SIGCHLD,
+                Pid = Process.TGID,
+                Status = (int)Signal.SIGCONT,
+                Code = 6 // CLD_CONTINUED
+            });
 
         // Reschedule task
         CommonKernel.Schedule(this);
@@ -1336,7 +1398,7 @@ public class FiberTask
     //
     // RunSlice is always called with Status == Running (enforced by the scheduler).
     // When it returns, the task must be in one of: Waiting, Ready, or Terminated.
-    public void RunSlice(int instructionLimit = 1000000)
+    public void RunSlice(int instructionLimit = 10_000_000)
     {
         CommonKernel.CurrentTask = this;
         try
@@ -1508,6 +1570,7 @@ public class FiberTask
                 case EmuStatus.Running: // instruction quota exhausted
                     // Normal yield (quota or explicit sched_yield if implemented)
                     // Re-queue so other tasks get a turn
+                    ClearInteractiveBurst();
                     Status = FiberTaskStatus.Ready;
                     CommonKernel.Schedule(this);
                     break;
@@ -1768,6 +1831,13 @@ public class FiberTask
         return string.IsNullOrWhiteSpace(vma.Name) ? "<anonymous>" : vma.Name;
     }
 
+    internal enum SignalWaitKind
+    {
+        None,
+        WaitSet,
+        Interrupting
+    }
+
     public readonly struct WaitToken
     {
         internal WaitToken(FiberTask owner, long id)
@@ -1829,6 +1899,7 @@ public class FiberTask
         Engine? newCpu = null;
         FiberTask? child = null;
         Process? createdProcess = null;
+        List<VMAManager.NativeRange>? skippedDontForkRanges = null;
         var linkedToParentChildren = false;
 
         try
@@ -1849,12 +1920,15 @@ public class FiberTask
             }
             else
             {
-                var newMem = cloneVm ? Process.Mem : Process.Mem.Clone();
+                var newMem = cloneVm ? Process.Mem : Process.Mem.Clone(out skippedDontForkRanges);
                 if (cloneVm) newMem.AddSharedRef();
 
                 if (!cloneVm)
                 {
                     newMem.RebuildExternalMappingsFromNative(newCpu, newMem.VMAs);
+                    if (skippedDontForkRanges != null)
+                        foreach (var range in skippedDontForkRanges)
+                            newCpu.MemUnmap(range.Start, range.Length);
 
                     foreach (var vma in Process.Mem.VMAs)
                     {
@@ -1886,6 +1960,8 @@ public class FiberTask
                 };
                 createdProcess = newProc;
                 newProc.CopyImageFrom(Process);
+                newProc.CopyResourceLimitsFrom(Process);
+                CredentialService.CopyCredentials(Process, newProc);
 
                 // Inherit signal dispositions
                 foreach (var kv in Process.SignalActions) newProc.SignalActions[kv.Key] = kv.Value;

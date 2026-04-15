@@ -7,9 +7,30 @@ namespace Fiberish.Auth.Permission;
 
 public static class DacPolicy
 {
+    public readonly record struct CreationMetadata(int Mode, int Uid, int Gid);
+
     public static int ApplyUmask(int requestedMode, int umask)
     {
         return requestedMode & 0xFFF & ~umask;
+    }
+
+    public static CreationMetadata ComputeCreationMetadata(Process? process, Inode parentDirectory, int requestedMode,
+        bool creatingDirectory)
+    {
+        const int S_ISGID = 0x400;
+
+        var uid = process?.FSUID ?? 0;
+        var gid = process?.FSGID ?? 0;
+        var mode = ApplyUmask(requestedMode, process?.Umask ?? 0);
+
+        if ((parentDirectory.Mode & S_ISGID) != 0)
+        {
+            gid = parentDirectory.Gid;
+            if (creatingDirectory)
+                mode |= S_ISGID;
+        }
+
+        return new CreationMetadata(mode, uid, gid);
     }
 
     public static int CheckPathAccess(Process process, Inode inode, AccessMode mode, bool useEffectiveIds)
@@ -46,6 +67,10 @@ public static class DacPolicy
     {
         if (process.EUID == 0) return 0;
 
+        // Linux allows an unprivileged no-op ownership change even when the caller
+        // does not own the file, because neither uid nor gid changes.
+        if (uid == -1 && gid == -1) return 0;
+
         // Unprivileged users may only retain ownership and optionally change group to one they are in.
         if (uid != -1 && uid != inode.Uid) return -(int)Errno.EPERM;
         if (process.FSUID != inode.Uid) return -(int)Errno.EPERM;
@@ -73,11 +98,33 @@ public static class DacPolicy
 
     public static int ApplySetIdClearOnChown(Inode inode, int oldUid, int oldGid, int newUid, int newGid)
     {
-        if (inode.Type != InodeType.File) return inode.Mode;
         if (oldUid == newUid && oldGid == newGid) return inode.Mode;
+        if (inode.Type == InodeType.Symlink) return inode.Mode;
 
-        // Linux-like: ownership change clears S_ISUID/S_ISGID on regular files.
+        // Linux clears S_ISUID/S_ISGID on ownership changes for non-symlink
+        // objects that can carry mode bits in pjdfstest coverage.
         return inode.Mode & ~0xC00;
+    }
+
+    public static int ApplySetIdClearOnWrite(Process process, Inode inode)
+    {
+        if (inode.Type != InodeType.File) return inode.Mode;
+        if (process.FSUID == 0 || process.FSUID == inode.Uid) return inode.Mode;
+
+        // Linux clears S_ISUID/S_ISGID on regular-file writes by non-owner writers.
+        return inode.Mode & ~0xC00;
+    }
+
+    public static int CanRemoveOrRenameEntry(Process process, Inode parentDirectory, Inode victim)
+    {
+        const int S_ISVTX = 0x200;
+
+        if (process.FSUID == 0) return 0;
+        if ((parentDirectory.Mode & S_ISVTX) == 0) return 0;
+        if (process.FSUID == parentDirectory.Uid) return 0;
+        if (process.FSUID == victim.Uid) return 0;
+
+        return -(int)Errno.EPERM;
     }
 
     private static int ResolvePermissionClass(Process process, Inode inode, int uid, int gid, bool useEffectiveIds)

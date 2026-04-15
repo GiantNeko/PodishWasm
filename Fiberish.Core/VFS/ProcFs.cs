@@ -1,3 +1,4 @@
+using Fiberish.Memory;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -7,14 +8,15 @@ namespace Fiberish.VFS;
 
 public class ProcFileSystem : FileSystem
 {
-    public ProcFileSystem(DeviceNumberManager? devManager = null) : base(devManager)
+    public ProcFileSystem(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext)
     {
         Name = "proc";
     }
 
     public override SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data)
     {
-        return new ProcSuperBlock(fsType, DevManager);
+        return new ProcSuperBlock(fsType, DevManager, MemoryContext);
     }
 }
 
@@ -22,8 +24,9 @@ public class ProcSuperBlock : SuperBlock, IDentryCacheDropper
 {
     private ulong _nextIno = 1;
 
-    public ProcSuperBlock(FileSystemType type, DeviceNumberManager? devManager = null) :
-        base(devManager)
+    public ProcSuperBlock(FileSystemType type, DeviceNumberManager? devManager = null,
+        MemoryRuntimeContext? memoryContext = null) :
+        base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         Type = type;
 
@@ -113,33 +116,41 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public Dentry? Lookup(FiberTask task, string name)
+    public Dentry? Lookup(FiberTask task, ReadOnlySpan<byte> name)
     {
         if (Dentries.Count == 0) return null;
         var root = Dentries[0];
 
         if (root.TryGetCachedChild(name, out var cached))
         {
-            if (int.TryParse(name, out var cachedPid) && task.CommonKernel.GetProcess(cachedPid) == null)
+            if (FsEncoding.TryParseAsciiInt32(name, out var cachedPid) && task.CommonKernel.GetProcess(cachedPid) == null)
                 _ = root.TryUncacheChild(name, "ProcRootInode.Lookup.stale-pid", out _);
             else
                 return cached;
         }
 
-        var created = name switch
-        {
-            "mounts" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateMounts(ctx.SyscallManager)),
-            "mountinfo" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateMountInfo(ctx.SyscallManager)),
-            "cpuinfo" => CreateFile(root, name, 0x124, _ => ProcFsManager.GenerateCpuInfo()),
-            "meminfo" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateMemInfo(ctx.SyscallManager)),
-            "version" => CreateFile(root, name, 0x124, _ => ProcFsManager.GenerateVersion()),
-            "stat" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateSystemStat(ctx.Scheduler)),
-            "uptime" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateUptime(ctx.Scheduler)),
-            "loadavg" => CreateFile(root, name, 0x124, ctx => ProcFsManager.GenerateLoadAvg(ctx.Scheduler)),
-            "sys" => CreateSysDirectory(root, name),
-            "self" => CreateSelfSymlink(root, name),
-            _ => null
-        };
+        var childName = FsName.FromBytes(name);
+        Dentry? created = null;
+        if (name.SequenceEqual("mounts"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateMounts(ctx.SyscallManager));
+        else if (name.SequenceEqual("mountinfo"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateMountInfo(ctx.SyscallManager));
+        else if (name.SequenceEqual("cpuinfo"u8))
+            created = CreateFile(root, childName, 0x124, _ => ProcFsManager.GenerateCpuInfo());
+        else if (name.SequenceEqual("meminfo"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateMemInfo(ctx.SyscallManager));
+        else if (name.SequenceEqual("version"u8))
+            created = CreateFile(root, childName, 0x124, _ => ProcFsManager.GenerateVersion());
+        else if (name.SequenceEqual("stat"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateSystemStat(ctx.Scheduler));
+        else if (name.SequenceEqual("uptime"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateUptime(ctx.Scheduler));
+        else if (name.SequenceEqual("loadavg"u8))
+            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateLoadAvg(ctx.Scheduler));
+        else if (name.SequenceEqual("sys"u8))
+            created = CreateSysDirectory(root, childName);
+        else if (name.SequenceEqual("self"u8))
+            created = CreateSelfSymlink(root, childName);
 
         if (created != null)
         {
@@ -147,7 +158,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             return created;
         }
 
-        if (!int.TryParse(name, out var pid)) return null;
+        if (!FsEncoding.TryParseAsciiInt32(name, out var pid)) return null;
         if (task.CommonKernel.GetProcess(pid) == null) return null;
 
         created = CreatePidDirectory(root, pid);
@@ -155,13 +166,15 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         return created;
     }
 
-    public bool RevalidateCachedChild(FiberTask task, Dentry parent, string name, Dentry cached)
+    public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
+        if (!FsEncoding.IsValidUtf8(name))
+            return false;
         // /proc/self must always reflect current task.
-        if (name == "self") return false;
+        if (name.SequenceEqual("self"u8)) return false;
 
         // /proc/<pid> must track live task table.
-        if (int.TryParse(name, out var pid))
+        if (FsEncoding.TryParseAsciiInt32(name, out var pid))
             return task.CommonKernel.GetProcess(pid) != null;
 
         return true;
@@ -171,24 +184,24 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
     {
         var entries = new List<DirectoryEntry>
         {
-            new() { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new() { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new() { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new() { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         };
 
-        entries.Add(new DirectoryEntry { Name = "mounts", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "mountinfo", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "cpuinfo", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "meminfo", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "version", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "stat", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "uptime", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "loadavg", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "sys", Ino = 0, Type = InodeType.Directory });
-        entries.Add(new DirectoryEntry { Name = "self", Ino = 0, Type = InodeType.Symlink });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("stat"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("uptime"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("loadavg"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("sys"), Ino = 0, Type = InodeType.Directory });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("self"), Ino = 0, Type = InodeType.Symlink });
 
         var processes = task.CommonKernel.GetProcessesSnapshot();
         foreach (var process in processes)
-            entries.Add(new DirectoryEntry { Name = process.TGID.ToString(), Ino = 0, Type = InodeType.Directory });
+            entries.Add(new DirectoryEntry { Name = FsName.FromString(process.TGID.ToString()), Ino = 0, Type = InodeType.Directory });
 
         return entries;
     }
@@ -198,7 +211,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         return null;
     }
 
-    public override bool RevalidateCachedChild(Dentry parent, string name, Dentry cached)
+    public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         return false;
     }
@@ -207,18 +220,18 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
     {
         return
         [
-            new DirectoryEntry { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "..", Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "mounts", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "mountinfo", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "cpuinfo", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "meminfo", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "version", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "stat", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "uptime", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "loadavg", Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = "sys", Ino = 0, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "self", Ino = 0, Type = InodeType.Symlink }
+            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("stat"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("uptime"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("loadavg"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("sys"), Ino = 0, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString("self"), Ino = 0, Type = InodeType.Symlink }
         ];
     }
 
@@ -228,19 +241,19 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         return new Dentry(pid.ToString(), inode, parent, _sb);
     }
 
-    private Dentry CreateSelfSymlink(Dentry parent, string name)
+    private Dentry CreateSelfSymlink(Dentry parent, FsName name)
     {
         var inode = new ProcSelfSymlinkInode(_sb);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateSysDirectory(Dentry parent, string name)
+    private Dentry CreateSysDirectory(Dentry parent, FsName name)
     {
         var inode = new ProcSysRootInode(_sb);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateFile(Dentry parent, string name, int mode, Func<ProcOpenContext, string> contentFactory)
+    private Dentry CreateFile(Dentry parent, FsName name, int mode, Func<ProcOpenContext, string> contentFactory)
     {
         var inode = new ProcDynamicFileInode(_sb, mode, contentFactory);
         return new Dentry(name, inode, parent, _sb);
@@ -264,7 +277,7 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public Dentry? Lookup(FiberTask task, string name)
+    public Dentry? Lookup(FiberTask task, ReadOnlySpan<byte> name)
     {
         if (Dentries.Count == 0) return null;
         if (task.CommonKernel.GetProcess(_pid) == null) return null;
@@ -273,39 +286,46 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
         if (dir.TryGetCachedChild(name, out var cached))
             return cached;
 
-        var created = name switch
-        {
-            "status" => CreateFile(dir, name, 0x124, _ =>
+        var childName = FsName.FromBytes(name);
+        Dentry? created = null;
+        if (name.SequenceEqual("status"u8))
+            created = CreateFile(dir, childName, 0x124, _ =>
             {
                 var p = task.CommonKernel.GetProcess(_pid);
                 return p == null ? string.Empty : ProcFsManager.GenerateStatus(p);
-            }),
-            "cmdline" => CreateFile(dir, name, 0x124, _ =>
+            });
+        else if (name.SequenceEqual("cmdline"u8))
+            created = CreateFile(dir, childName, 0x124, _ =>
             {
                 var p = task.CommonKernel.GetProcess(_pid);
                 return p == null ? string.Empty : ProcFsManager.GenerateCmdline(p);
-            }),
-            "stat" => CreateFile(dir, name, 0x124, _ =>
+            });
+        else if (name.SequenceEqual("stat"u8))
+            created = CreateFile(dir, childName, 0x124, _ =>
             {
                 var p = task.CommonKernel.GetProcess(_pid);
                 return p == null ? string.Empty : ProcFsManager.GenerateStat(p);
-            }),
-            "mountinfo" => CreateFile(dir, name, 0x124, ctx => ProcFsManager.GenerateMountInfo(ctx.SyscallManager)),
-            "fd" => CreateFdDir(dir, name),
-            "fdinfo" => CreateFdInfoDir(dir, name),
-            "exe" => CreateSymlink(dir, name, p => p.ExecutablePath),
-            "cwd" => CreateSymlink(dir, name, p =>
+            });
+        else if (name.SequenceEqual("mountinfo"u8))
+            created = CreateFile(dir, childName, 0x124, ctx => ProcFsManager.GenerateMountInfo(ctx.SyscallManager));
+        else if (name.SequenceEqual("fd"u8))
+            created = CreateFdDir(dir, childName);
+        else if (name.SequenceEqual("fdinfo"u8))
+            created = CreateFdInfoDir(dir, childName);
+        else if (name.SequenceEqual("exe"u8))
+            created = CreateSymlink(dir, childName, p => FsEncoding.EncodeUtf8(p.ExecutablePath));
+        else if (name.SequenceEqual("cwd"u8))
+            created = CreateSymlink(dir, childName, p =>
             {
                 var proc = p.Syscalls;
-                return proc.GetAbsolutePath(proc.CurrentWorkingDirectory);
-            }),
-            "root" => CreateSymlink(dir, name, p =>
+                return proc.GetAbsolutePathBytes(proc.CurrentWorkingDirectory);
+            });
+        else if (name.SequenceEqual("root"u8))
+            created = CreateSymlink(dir, childName, p =>
             {
                 var proc = p.Syscalls;
-                return proc.GetAbsolutePath(proc.ProcessRoot);
-            }),
-            _ => null
-        };
+                return proc.GetAbsolutePathBytes(proc.ProcessRoot);
+            });
 
         if (created != null)
             dir.CacheChild(created, "ProcPidDirectoryInode.Lookup");
@@ -313,13 +333,14 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
         return created;
     }
 
-    public bool RevalidateCachedChild(FiberTask task, Dentry parent, string name, Dentry cached)
+    public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         // Whole /proc/<pid> subtree becomes invalid once process is gone.
         if (task.CommonKernel.GetProcess(_pid) == null) return false;
 
         // Keep fd/fdinfo hot paths fresh because child fd tables are highly dynamic.
-        if (name is "fd" or "fdinfo") return false;
+        if (!FsEncoding.IsValidUtf8(name)) return false;
+        if (name.SequenceEqual("fd"u8) || name.SequenceEqual("fdinfo"u8)) return false;
 
         return true;
     }
@@ -328,22 +349,22 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
     {
         var entries = new List<DirectoryEntry>
         {
-            new() { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new() { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new() { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new() { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         };
 
         if (task.CommonKernel.GetProcess(_pid) == null)
             return entries;
 
-        entries.Add(new DirectoryEntry { Name = "status", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "cmdline", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "stat", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "mountinfo", Ino = 0, Type = InodeType.File });
-        entries.Add(new DirectoryEntry { Name = "fd", Ino = 0, Type = InodeType.Directory });
-        entries.Add(new DirectoryEntry { Name = "fdinfo", Ino = 0, Type = InodeType.Directory });
-        entries.Add(new DirectoryEntry { Name = "exe", Ino = 0, Type = InodeType.Symlink });
-        entries.Add(new DirectoryEntry { Name = "cwd", Ino = 0, Type = InodeType.Symlink });
-        entries.Add(new DirectoryEntry { Name = "root", Ino = 0, Type = InodeType.Symlink });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("status"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("cmdline"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("stat"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("fd"), Ino = 0, Type = InodeType.Directory });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("fdinfo"), Ino = 0, Type = InodeType.Directory });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("exe"), Ino = 0, Type = InodeType.Symlink });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("cwd"), Ino = 0, Type = InodeType.Symlink });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("root"), Ino = 0, Type = InodeType.Symlink });
         return entries;
     }
 
@@ -352,7 +373,7 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
         return null;
     }
 
-    public override bool RevalidateCachedChild(Dentry parent, string name, Dentry cached)
+    public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         return false;
     }
@@ -361,30 +382,30 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
     {
         return
         [
-            new DirectoryEntry { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         ];
     }
 
-    private Dentry CreateFile(Dentry parent, string name, int mode, Func<ProcOpenContext, string> contentFactory)
+    private Dentry CreateFile(Dentry parent, FsName name, int mode, Func<ProcOpenContext, string> contentFactory)
     {
         var inode = new ProcDynamicFileInode(_sb, mode, contentFactory);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateFdDir(Dentry parent, string name)
+    private Dentry CreateFdDir(Dentry parent, FsName name)
     {
         var inode = new ProcPidFdDirectoryInode(_sb, _pid);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateFdInfoDir(Dentry parent, string name)
+    private Dentry CreateFdInfoDir(Dentry parent, FsName name)
     {
         var inode = new ProcPidFdInfoDirectoryInode(_sb, _pid);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateSymlink(Dentry parent, string name, Func<Process, string> resolver)
+    private Dentry CreateSymlink(Dentry parent, FsName name, Func<Process, byte[]> resolver)
     {
         var inode = new ProcPidSymlinkInode(_sb, _pid, resolver);
         return new Dentry(name, inode, parent, _sb);
@@ -395,9 +416,9 @@ file sealed class ProcPidSymlinkInode : Inode, IContextualSymlinkInode
 {
     private readonly int _pid;
     private readonly ProcSuperBlock _sb;
-    private readonly Func<Process, string> _targetResolver;
+    private readonly Func<Process, byte[]> _targetResolver;
 
-    public ProcPidSymlinkInode(ProcSuperBlock sb, int pid, Func<Process, string> targetResolver)
+    public ProcPidSymlinkInode(ProcSuperBlock sb, int pid, Func<Process, byte[]> targetResolver)
     {
         _sb = sb;
         _pid = pid;
@@ -410,14 +431,14 @@ file sealed class ProcPidSymlinkInode : Inode, IContextualSymlinkInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public string Readlink(FiberTask task)
+    public byte[] Readlink(FiberTask task)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return string.Empty;
+        if (process == null) return [];
 
         var target = _targetResolver(process);
-        if (string.IsNullOrEmpty(target))
-            return string.Empty;
+        if (target.Length == 0)
+            return [];
         return target;
     }
 
@@ -445,12 +466,12 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public Dentry? Lookup(FiberTask task, string name)
+    public Dentry? Lookup(FiberTask task, ReadOnlySpan<byte> name)
     {
         if (Dentries.Count == 0) return null;
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return null;
-        if (!int.TryParse(name, out var fd)) return null;
+        if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return null;
         if (!process.Syscalls.FDs.ContainsKey(fd))
             return null;
 
@@ -459,16 +480,16 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
             return cached;
 
         var inode = new ProcPidFdSymlinkInode(_sb, _pid, fd);
-        var dentry = new Dentry(name, inode, dir, _sb);
+        var dentry = new Dentry(FsName.FromBytes(name), inode, dir, _sb);
         dir.CacheChild(dentry, "ProcPidFdDirectoryInode.Lookup");
         return dentry;
     }
 
-    public bool RevalidateCachedChild(FiberTask task, Dentry parent, string name, Dentry cached)
+    public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return false;
-        if (!int.TryParse(name, out var fd)) return false;
+        if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return false;
         return process.Syscalls.FDs.ContainsKey(fd);
     }
 
@@ -476,15 +497,15 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
     {
         var entries = new List<DirectoryEntry>
         {
-            new() { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new() { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new() { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new() { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         };
 
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return entries;
 
         foreach (var fd in process.Syscalls.FDs.Keys.OrderBy(k => k))
-            entries.Add(new DirectoryEntry { Name = fd.ToString(), Ino = 0, Type = InodeType.Symlink });
+            entries.Add(new DirectoryEntry { Name = FsName.FromString(fd.ToString()), Ino = 0, Type = InodeType.Symlink });
         return entries;
     }
 
@@ -493,7 +514,7 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
         return null;
     }
 
-    public override bool RevalidateCachedChild(Dentry parent, string name, Dentry cached)
+    public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         return false;
     }
@@ -502,8 +523,8 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
     {
         return
         [
-            new DirectoryEntry { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         ];
     }
 }
@@ -525,12 +546,12 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public Dentry? Lookup(FiberTask task, string name)
+    public Dentry? Lookup(FiberTask task, ReadOnlySpan<byte> name)
     {
         if (Dentries.Count == 0) return null;
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return null;
-        if (!int.TryParse(name, out var fd)) return null;
+        if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return null;
         if (!process.Syscalls.FDs.ContainsKey(fd)) return null;
 
         var dir = Dentries[0];
@@ -538,16 +559,16 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
             return cached;
 
         var inode = new ProcPidFdInfoFileInode(_sb, _pid, fd);
-        var dentry = new Dentry(name, inode, dir, _sb);
+        var dentry = new Dentry(FsName.FromBytes(name), inode, dir, _sb);
         dir.CacheChild(dentry, "ProcPidFdInfoDirectoryInode.Lookup");
         return dentry;
     }
 
-    public bool RevalidateCachedChild(FiberTask task, Dentry parent, string name, Dentry cached)
+    public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return false;
-        if (!int.TryParse(name, out var fd)) return false;
+        if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return false;
         return process.Syscalls.FDs.ContainsKey(fd);
     }
 
@@ -555,15 +576,15 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
     {
         var entries = new List<DirectoryEntry>
         {
-            new() { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new() { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new() { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new() { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         };
 
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null) return entries;
 
         foreach (var fd in process.Syscalls.FDs.Keys.OrderBy(k => k))
-            entries.Add(new DirectoryEntry { Name = fd.ToString(), Ino = 0, Type = InodeType.File });
+            entries.Add(new DirectoryEntry { Name = FsName.FromString(fd.ToString()), Ino = 0, Type = InodeType.File });
         return entries;
     }
 
@@ -572,7 +593,7 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
         return null;
     }
 
-    public override bool RevalidateCachedChild(Dentry parent, string name, Dentry cached)
+    public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         return false;
     }
@@ -581,8 +602,8 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
     {
         return
         [
-            new DirectoryEntry { Name = ".", Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = "..", Ino = Ino, Type = InodeType.Directory }
+            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory }
         ];
     }
 }
@@ -590,6 +611,7 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
 file sealed class ProcPidFdSymlinkInode : Inode, IMagicSymlinkInode, IContextualMagicSymlinkInode,
     IContextualSymlinkInode
 {
+    private static readonly byte[] DeletedSuffixBytes = " (deleted)"u8.ToArray();
     private readonly int _fd;
     private readonly int _pid;
     private readonly ProcSuperBlock _sb;
@@ -607,41 +629,58 @@ file sealed class ProcPidFdSymlinkInode : Inode, IMagicSymlinkInode, IContextual
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public bool TryResolveLink(FiberTask task, out LinuxFile file)
+    public bool TryResolveLink(FiberTask task, out PathLocation path)
     {
         var process = task.CommonKernel.GetProcess(_pid);
         if (process == null)
         {
-            file = null!;
+            path = PathLocation.None;
             return false;
         }
 
         if (!process.Syscalls.FDs.TryGetValue(_fd, out var existing) || existing == null)
         {
-            file = null!;
+            path = PathLocation.None;
             return false;
         }
 
-        file = existing;
+        if (!existing.LivePath.IsValid || existing.LivePath.Dentry!.Inode == null)
+        {
+            path = PathLocation.None;
+            return false;
+        }
+
+        path = existing.LivePath;
         return true;
     }
 
-    public string Readlink(FiberTask task)
+    public byte[] Readlink(FiberTask task)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return string.Empty;
-        if (!process.Syscalls.FDs.TryGetValue(_fd, out var file)) return string.Empty;
+        if (process == null) return [];
+        if (!process.Syscalls.FDs.TryGetValue(_fd, out var file)) return [];
 
-        if (file.Mount?.FsType == "anon_inodefs")
-            return $"anon_inode:{file.Dentry.Name}";
+        if (file.Mount?.FsType == "anon_inodefs" && file.OpenedInode is not TmpfsInode { IsMemfd: true })
+            return FsEncoding.EncodeUtf8($"anon_inode:{file.Dentry.Name.ToDebugString()}");
 
-        var loc = new PathLocation(file.Dentry, file.Mount);
-        return process.Syscalls.GetAbsolutePath(loc);
+        if (file.OpenedInode is TmpfsInode { IsMemfd: true } memfdInode)
+            return FsEncoding.EncodeUtf8($"/memfd:{memfdInode.MemfdDisplayName}");
+
+        var path = process.Syscalls.GetAbsolutePathBytes(file.LivePath);
+        if (!file.LivePath.Dentry!.IsHashed && file.OpenedInode is not TmpfsInode { IsMemfd: true })
+        {
+            var result = new byte[path.Length + DeletedSuffixBytes.Length];
+            path.CopyTo(result, 0);
+            DeletedSuffixBytes.CopyTo(result, path.Length);
+            return result;
+        }
+
+        return path;
     }
 
-    public bool TryResolveLink(out LinuxFile file)
+    public bool TryResolveLink(out PathLocation path)
     {
-        file = null!;
+        path = PathLocation.None;
         return false;
     }
 
@@ -744,33 +783,38 @@ file sealed class ProcSysRootInode : Inode
 
     public override Dentry? Lookup(string name)
     {
+        return FsEncoding.TryEncodeUtf8(name, out var encoded) ? Lookup(encoded) : null;
+    }
+
+    public override Dentry? Lookup(ReadOnlySpan<byte> name)
+    {
         if (Dentries.Count == 0) return null;
         var dir = Dentries[0];
 
         if (dir.TryGetCachedChild(name, out var cached))
             return cached;
 
-        var created = (_kind, name) switch
-        {
-            (ProcSysKind.Root, "kernel") => CreateDir(dir, name, ProcSysKind.Kernel),
-            (ProcSysKind.Root, "vm") => CreateDir(dir, name, ProcSysKind.Vm),
-
-            (ProcSysKind.Kernel, "hostname") => CreateFile(dir, name,
-                ctx => ProcFsManager.GenerateSysKernelHostname(ctx.Process)),
-            (ProcSysKind.Kernel, "osrelease") => CreateFile(dir, name,
-                ctx => ProcFsManager.GenerateSysKernelOsRelease(ctx.Process)),
-            (ProcSysKind.Kernel, "ostype") => CreateFile(dir, name,
-                ctx => ProcFsManager.GenerateSysKernelOstype(ctx.Process)),
-            (ProcSysKind.Kernel, "version") => CreateFile(dir, name,
-                ctx => ProcFsManager.GenerateSysKernelVersion(ctx.Process)),
-
-            (ProcSysKind.Vm, "overcommit_memory") => CreateFile(dir, name,
-                _ => ProcFsManager.GenerateSysVmOvercommitMemory()),
-            (ProcSysKind.Vm, "swappiness") => CreateFile(dir, name, _ => ProcFsManager.GenerateSysVmSwappiness()),
-            (ProcSysKind.Vm, "drop_caches") => CreateFile(dir, name,
-                _ => ProcFsManager.GenerateSysVmDropCaches(), 0x1A4, HandleDropCachesWrite),
-            _ => null
-        };
+        var childName = FsName.FromBytes(name);
+        Dentry? created = null;
+        if (_kind == ProcSysKind.Root && name.SequenceEqual("kernel"u8))
+            created = CreateDir(dir, childName, ProcSysKind.Kernel);
+        else if (_kind == ProcSysKind.Root && name.SequenceEqual("vm"u8))
+            created = CreateDir(dir, childName, ProcSysKind.Vm);
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("hostname"u8))
+            created = CreateFile(dir, childName, ctx => ProcFsManager.GenerateSysKernelHostname(ctx.Process));
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("osrelease"u8))
+            created = CreateFile(dir, childName, ctx => ProcFsManager.GenerateSysKernelOsRelease(ctx.Process));
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("ostype"u8))
+            created = CreateFile(dir, childName, ctx => ProcFsManager.GenerateSysKernelOstype(ctx.Process));
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("version"u8))
+            created = CreateFile(dir, childName, ctx => ProcFsManager.GenerateSysKernelVersion(ctx.Process));
+        else if (_kind == ProcSysKind.Vm && name.SequenceEqual("overcommit_memory"u8))
+            created = CreateFile(dir, childName, _ => ProcFsManager.GenerateSysVmOvercommitMemory());
+        else if (_kind == ProcSysKind.Vm && name.SequenceEqual("swappiness"u8))
+            created = CreateFile(dir, childName, _ => ProcFsManager.GenerateSysVmSwappiness());
+        else if (_kind == ProcSysKind.Vm && name.SequenceEqual("drop_caches"u8))
+            created = CreateFile(dir, childName, _ => ProcFsManager.GenerateSysVmDropCaches(), 0x1A4,
+                HandleDropCachesWrite);
 
         if (created != null)
             dir.CacheChild(created, "ProcSysRootInode.Lookup");
@@ -808,13 +852,13 @@ file sealed class ProcSysRootInode : Inode
         return entries;
     }
 
-    private Dentry CreateDir(Dentry parent, string name, ProcSysKind kind)
+    private Dentry CreateDir(Dentry parent, FsName name, ProcSysKind kind)
     {
         var inode = new ProcSysRootInode(_sb, kind);
         return new Dentry(name, inode, parent, _sb);
     }
 
-    private Dentry CreateFile(Dentry parent, string name, Func<ProcOpenContext, string> contentFactory,
+    private Dentry CreateFile(Dentry parent, FsName name, Func<ProcOpenContext, string> contentFactory,
         int mode = 0x124,
         ProcWriteHandler? writeHandler = null)
     {
@@ -864,9 +908,9 @@ file sealed class ProcSelfSymlinkInode : Inode, IContextualSymlinkInode
         MTime = ATime = CTime = DateTime.UtcNow;
     }
 
-    public string Readlink(FiberTask task)
+    public byte[] Readlink(FiberTask task)
     {
-        return task.Process.TGID.ToString();
+        return FsEncoding.EncodeUtf8(task.Process.TGID.ToString());
     }
 
     public override int Readlink(out string? target)

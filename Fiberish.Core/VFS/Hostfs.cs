@@ -11,7 +11,8 @@ namespace Fiberish.VFS;
 
 public class Hostfs : FileSystem
 {
-    public Hostfs(DeviceNumberManager? devManager = null) : base(devManager)
+    public Hostfs(DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext)
     {
         Name = "hostfs";
     }
@@ -19,8 +20,8 @@ public class Hostfs : FileSystem
     public override SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data)
     {
         var opts = HostfsMountOptions.Parse(data as string);
-        var sb = new HostSuperBlock(fsType, devName, opts, DevManager); // devName is the root path on host
-        var rootDentry = sb.GetDentry(devName, "/", null) ??
+        var sb = new HostSuperBlock(fsType, devName, opts, DevManager, MemoryContext); // devName is the root path on host
+        var rootDentry = sb.GetDentry(devName, FsName.Empty, null) ??
                          throw new FileNotFoundException("Root path not found", devName);
         sb.Root = rootDentry;
         sb.Root.Parent = sb.Root;
@@ -48,7 +49,8 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
     private ulong _nextIno = 1;
 
     public HostSuperBlock(FileSystemType type, string hostRoot, HostfsMountOptions options,
-        DeviceNumberManager? devManager = null) : base(devManager)
+        DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null)
+        : base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         Type = type;
         HostRoot = NormalizeHostPath(hostRoot);
@@ -101,12 +103,12 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
         return dropped;
     }
 
-    public Dentry? GetDentry(string hostPath, string name, Dentry? parent)
+    public Dentry? GetDentry(string hostPath, FsName name, Dentry? parent)
     {
         return TryGetDentry(hostPath, name, parent, out var dentry, out _) ? dentry : null;
     }
 
-    internal bool TryGetDentry(string hostPath, string name, Dentry? parent, out Dentry? dentry, out int error)
+    internal bool TryGetDentry(string hostPath, FsName name, Dentry? parent, out Dentry? dentry, out int error)
     {
         var normalizedPath = NormalizeHostPath(hostPath);
         dentry = null;
@@ -167,6 +169,28 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
 
         error = 0;
         return true;
+    }
+
+    internal static bool TryCreateFsNameFromHostName(string hostName, out FsName name)
+    {
+        ArgumentNullException.ThrowIfNull(hostName);
+
+        if (hostName.Length == 0 || hostName == "/")
+        {
+            name = FsName.Empty;
+            return true;
+        }
+
+        try
+        {
+            name = FsName.FromOwnedBytes(FsEncoding.EncodeUtf8(hostName));
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            name = default;
+            return false;
+        }
     }
 
     public override void WriteInode(Inode inode)
@@ -726,21 +750,21 @@ internal sealed class HostfsMetadataStore
         }
     }
 
-    public Dictionary<string, byte[]> LoadXAttrs(HostInode inode, string hostPath)
+    public FsNameMap<byte[]> LoadXAttrs(HostInode inode, string hostPath)
     {
-        if (!IsEnabled) return new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        if (!IsEnabled) return new FsNameMap<byte[]>();
         var normalizedPath = NormalizeHostPath(hostPath);
         lock (_lock)
         {
             var objectId = EnsureObjectIdForInodeNoLock(inode, normalizedPath);
             if (!TryLoadObjectNoLock(objectId, out var meta) || meta.XAttrs == null)
-                return new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                return new FsNameMap<byte[]>();
 
-            var dict = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var dict = new FsNameMap<byte[]>();
             foreach (var kv in meta.XAttrs)
                 try
                 {
-                    dict[kv.Key] = Convert.FromBase64String(kv.Value);
+                    dict.Set(FsName.FromString(kv.Key), Convert.FromBase64String(kv.Value));
                 }
                 catch
                 {
@@ -750,7 +774,7 @@ internal sealed class HostfsMetadataStore
         }
     }
 
-    public void SaveXAttrs(HostInode inode, string hostPath, Dictionary<string, byte[]> xattrs)
+    public void SaveXAttrs(HostInode inode, string hostPath, FsNameMap<byte[]> xattrs)
     {
         if (!IsEnabled) return;
         var normalizedPath = NormalizeHostPath(hostPath);
@@ -759,7 +783,7 @@ internal sealed class HostfsMetadataStore
             var objectId = EnsureObjectIdForInodeNoLock(inode, normalizedPath);
             var encoded = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var kv in xattrs)
-                encoded[kv.Key] = Convert.ToBase64String(kv.Value);
+                encoded[kv.Key.ToString()] = Convert.ToBase64String(kv.Value);
             var baseRecord = TryLoadObjectNoLock(objectId, out var existing)
                 ? existing
                 : new HostfsObjectRecord(objectId);
@@ -1200,6 +1224,12 @@ internal static partial class HostfsOwnershipMapper
 
     public static int SetGuestOwnership(HostInode inode, int uid, int gid)
     {
+        if (uid == -1 && gid == -1)
+        {
+            inode.CTime = DateTime.Now;
+            return 0;
+        }
+
         var opts = ((HostSuperBlock)inode.SuperBlock).Options;
         if ((opts.MountUid.HasValue || opts.MountGid.HasValue) && (uid != -1 || gid != -1))
             return -(int)Errno.EPERM;
@@ -1260,7 +1290,7 @@ internal static partial class HostfsOwnershipMapper
     }
 }
 
-public partial class HostInode : Inode, IHostMappedCacheDropper
+public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
 {
     private readonly HashSet<string> _aliasPaths = new(OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -1276,7 +1306,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     private DateTime? _projectedCTime;
     private DateTime? _projectedMTime;
 
-    private Dictionary<string, byte[]>? _xattrs;
+    private FsNameMap<byte[]>? _xattrs;
 
     public HostInode(ulong ino, SuperBlock sb, string hostPath, InodeType type, int? initialLinkCount = null)
     {
@@ -1327,20 +1357,39 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
     internal string? MetadataObjectId { get; set; }
 
+    private bool TryGetBackingFileLength(out ulong hostLength)
+    {
+        if (HostInodeIdentityResolver.TryReadUnixStat(HostPath, out var statData))
+        {
+            hostLength = statData.SizeBytes <= 0 ? 0 : (ulong)statData.SizeBytes;
+            return true;
+        }
+
+        try
+        {
+            hostLength = (ulong)new FileInfo(HostPath).Length;
+            return true;
+        }
+        catch
+        {
+            hostLength = 0;
+            return false;
+        }
+    }
+
     public override ulong Size
     {
         get
         {
             if (Type == InodeType.Directory) return 4096;
             if (Type == InodeType.Symlink) return 0;
-            try
-            {
-                return (ulong)new FileInfo(HostPath).Length;
-            }
-            catch
-            {
+
+            if (!TryGetBackingFileLength(out var hostLength))
                 return base.Size;
-            }
+
+            return HasDirtyPageCachePages()
+                ? Math.Max(hostLength, base.Size)
+                : hostLength;
         }
         set => base.Size = value;
     }
@@ -1407,6 +1456,11 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         {
             return _mappedPageCache?.Trim(aggressive) ?? 0;
         }
+    }
+
+    internal override bool PreferHostMappedMappingPage(PageCacheAccessMode accessMode)
+    {
+        return Type == InodeType.File;
     }
 
     private static int NegErrnoFromPInvoke(int fallback = (int)Errno.EIO)
@@ -1528,13 +1582,21 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         return HostfsOwnershipMapper.SetGuestMode(this, mode);
     }
 
-    public override Dentry? Lookup(string name)
+    public override Dentry? Lookup(ReadOnlySpan<byte> name)
     {
         if (Type != InodeType.Directory) return null;
-        if (name == HostfsMetadataStore.MetaDirName) return null;
-        var subPath = Path.Combine(ResolveHostPath(), name);
+        if (!TryDecodeHostComponent(name, out var componentName, out var component))
+        {
+            SetLookupFailureError(-(int)Errno.ENOENT);
+            return null;
+        }
+
+        if (component == HostfsMetadataStore.MetaDirName) return null;
+
+        var subPath = Path.Combine(ResolveHostPath(), component);
         if (Dentries.Count == 0) return null;
-        if (((HostSuperBlock)SuperBlock).TryGetDentry(subPath, name, Dentries[0], out var dentry, out var error))
+        if (((HostSuperBlock)SuperBlock).TryGetDentry(subPath, componentName, Dentries[0], out var dentry,
+                out var error))
         {
             SetLookupFailureError(-(int)Errno.ENOENT);
             return dentry;
@@ -1544,10 +1606,18 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         return null;
     }
 
+    public override Dentry? Lookup(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return Lookup(FsEncoding.EncodeUtf8(name));
+    }
+
     public override int Create(Dentry dentry, int mode, int uid, int gid)
     {
         if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-        var subPath = Path.Combine(ResolveHostPath(), dentry.Name);
+        if (!TryDecodeHostComponent(dentry.Name, out var component))
+            return -(int)Errno.EINVAL;
+        var subPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (sb.PathExistsOnHostRaw(subPath)) return -(int)Errno.EEXIST;
 
@@ -1583,7 +1653,9 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     public override int Mkdir(Dentry dentry, int mode, int uid, int gid)
     {
         if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-        var subPath = Path.Combine(ResolveHostPath(), dentry.Name);
+        if (!TryDecodeHostComponent(dentry.Name, out var component))
+            return -(int)Errno.EINVAL;
+        var subPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (sb.PathExistsOnHostRaw(subPath)) return -(int)Errno.EEXIST;
 
@@ -1619,7 +1691,9 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     public override int Mknod(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
     {
         if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-        var subPath = Path.Combine(ResolveHostPath(), dentry.Name);
+        if (!TryDecodeHostComponent(dentry.Name, out var component))
+            return -(int)Errno.EINVAL;
+        var subPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (sb.PathExistsOnHostRaw(subPath)) return -(int)Errno.EEXIST;
 
@@ -1663,9 +1737,12 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         return 0;
     }
 
-    public override int Unlink(string name)
+    public override int Unlink(ReadOnlySpan<byte> name)
     {
-        var subPath = Path.Combine(ResolveHostPath(), name);
+        if (!TryDecodeHostComponent(name, out var componentName, out var component))
+            return -(int)Errno.EINVAL;
+
+        var subPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (!sb.TryGetRawNodeType(subPath, out var targetType))
             return -(int)Errno.ENOENT;
@@ -1673,7 +1750,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
             return -(int)Errno.EISDIR;
 
         // unlink(2) deletes the directory entry itself and must not follow symlinks.
-        var dentry = sb.GetDentry(subPath, name, null);
+        var dentry = sb.GetDentry(subPath, componentName, null);
         try
         {
             File.Delete(subPath);
@@ -1685,23 +1762,33 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
         sb.MetadataStore.RemovePath(subPath);
         NamespaceOps.OnEntryRemoved(dentry?.Inode, "HostInode.Unlink");
-        dentry?.UnbindInode("HostInode.Unlink");
+        if (dentry?.Inode != null && !dentry.Inode.HasActiveRuntimeRefs)
+            dentry.UnbindInode("HostInode.Unlink");
         if (Dentries.Count > 0)
-            _ = Dentries[0].TryUncacheChild(name, "HostInode.Unlink", out _);
+            _ = Dentries[0].TryUncacheChild(componentName, "HostInode.Unlink", out _);
         sb.RemoveDentry(subPath);
         return 0;
     }
 
-    public override int Rmdir(string name)
+    public override int Unlink(string name)
     {
-        var subPath = Path.Combine(ResolveHostPath(), name);
+        ArgumentNullException.ThrowIfNull(name);
+        return Unlink(FsEncoding.EncodeUtf8(name));
+    }
+
+    public override int Rmdir(ReadOnlySpan<byte> name)
+    {
+        if (!TryDecodeHostComponent(name, out var componentName, out var component))
+            return -(int)Errno.EINVAL;
+
+        var subPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (!sb.TryGetRawNodeType(subPath, out var targetType))
             return -(int)Errno.ENOENT;
         if (targetType != InodeType.Directory)
             return -(int)Errno.ENOTDIR;
 
-        var dentry = sb.GetDentry(subPath, name, null);
+        var dentry = sb.GetDentry(subPath, componentName, null);
         try
         {
             Directory.Delete(subPath, false);
@@ -1723,25 +1810,34 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         }
 
         if (Dentries.Count > 0)
-            _ = Dentries[0].TryUncacheChild(name, "HostInode.Rmdir", out _);
+            _ = Dentries[0].TryUncacheChild(componentName, "HostInode.Rmdir", out _);
         sb.RemoveDentry(subPath);
         return 0;
     }
 
-    public override int Rename(string oldName, Inode newParent, string newName)
+    public override int Rmdir(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return Rmdir(FsEncoding.EncodeUtf8(name));
+    }
+
+    public override int Rename(ReadOnlySpan<byte> oldName, Inode newParent, ReadOnlySpan<byte> newName)
     {
         if (Type != InodeType.Directory || newParent.Type != InodeType.Directory)
             return -(int)Errno.ENOTDIR;
+        if (!TryDecodeHostComponent(oldName, out var oldComponentName, out var oldComponent) ||
+            !TryDecodeHostComponent(newName, out var newComponentName, out var newComponent))
+            return -(int)Errno.EINVAL;
 
         if (newParent is not HostInode targetParent)
             return -(int)Errno.EXDEV;
-        var oldFullPath = Path.Combine(ResolveHostPath(), oldName);
-        var newFullPath = Path.Combine(targetParent.ResolveHostPath(), newName);
+        var oldFullPath = Path.Combine(ResolveHostPath(), oldComponent);
+        var newFullPath = Path.Combine(targetParent.ResolveHostPath(), newComponent);
         if (IsDescendantPath(oldFullPath, newFullPath))
             return -(int)Errno.EINVAL;
 
         var sb = (HostSuperBlock)SuperBlock;
-        var dentry = sb.GetDentry(oldFullPath, oldName, null);
+        var dentry = sb.GetDentry(oldFullPath, oldComponentName, null);
         if (dentry == null)
             return -(int)Errno.ENOENT;
         var sourceIsDirectory = dentry.Inode!.Type == InodeType.Directory;
@@ -1750,7 +1846,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         // Handle overwrite
         if (sb.TryGetRawNodeType(newFullPath, out var targetType))
         {
-            var targetDentry = sb.GetDentry(newFullPath, newName, null);
+            var targetDentry = sb.GetDentry(newFullPath, newComponentName, null);
             if (targetDentry != null && ReferenceEquals(targetDentry.Inode, dentry.Inode))
                 return 0;
 
@@ -1800,7 +1896,8 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
             targetDentry?.UnbindInode("HostInode.Rename.overwrite-target");
             if (targetParent.Dentries.Count > 0)
-                _ = targetParent.Dentries[0].TryUncacheChild(newName, "HostInode.Rename.overwrite-target", out _);
+                _ = targetParent.Dentries[0].TryUncacheChild(newComponentName,
+                    "HostInode.Rename.overwrite-target", out _);
             sb.MetadataStore.RemovePath(newFullPath);
             sb.RemoveDentry(newFullPath);
         }
@@ -1828,8 +1925,8 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         }
 
         if (Dentries.Count > 0)
-            _ = Dentries[0].TryUncacheChild(oldName, "HostInode.Rename.old-parent", out _);
-        dentry.Name = newName;
+            _ = Dentries[0].TryUncacheChild(oldComponentName, "HostInode.Rename.old-parent", out _);
+        dentry.Name = newComponentName;
         if (targetParent.Dentries.Count > 0)
         {
             dentry.Parent = targetParent.Dentries[0];
@@ -1840,6 +1937,13 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
             NamespaceOps.OnDirectoryMovedAcrossParents(this, targetParent, "HostInode.Rename");
 
         return 0;
+    }
+
+    public override int Rename(string oldName, Inode newParent, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentNullException.ThrowIfNull(newName);
+        return Rename(FsEncoding.EncodeUtf8(oldName), newParent, FsEncoding.EncodeUtf8(newName));
     }
 
     [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
@@ -1865,8 +1969,10 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     {
         if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
         if (oldInode is not HostInode hi) return -(int)Errno.EXDEV;
+        if (!TryDecodeHostComponent(dentry.Name, out var component))
+            return -(int)Errno.EINVAL;
 
-        var newPath = Path.Combine(ResolveHostPath(), dentry.Name);
+        var newPath = Path.Combine(ResolveHostPath(), component);
         var sourcePath = hi.ResolveHostPath();
         if (link(sourcePath, newPath) != 0)
             return NegErrnoFromPInvoke();
@@ -1885,7 +1991,9 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     public override int Symlink(Dentry dentry, string target, int uid, int gid)
     {
         if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-        var newPath = Path.Combine(ResolveHostPath(), dentry.Name);
+        if (!TryDecodeHostComponent(dentry.Name, out var component))
+            return -(int)Errno.EINVAL;
+        var newPath = Path.Combine(ResolveHostPath(), component);
         var sb = (HostSuperBlock)SuperBlock;
         if (sb.PathExistsOnHostRaw(newPath))
             return -(int)Errno.EEXIST;
@@ -1917,6 +2025,24 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         return 0;
     }
 
+    public override int Readlink(out byte[]? target)
+    {
+        var rc = Readlink(out string? decodedTarget);
+        if (rc < 0 || decodedTarget == null)
+        {
+            target = null;
+            return rc;
+        }
+
+        if (!FsEncoding.TryEncodeUtf8(decodedTarget, out target))
+        {
+            target = null;
+            return -(int)Errno.EIO;
+        }
+
+        return 0;
+    }
+
     public override int Readlink(out string? target)
     {
         try
@@ -1936,6 +2062,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
     {
         if (Type == InodeType.File)
         {
+            RefreshCleanPageCacheFromHostIfNeeded();
             var mode = FileMode.Open;
             var access = FileAccess.Read;
             var share = FileShare.ReadWrite;
@@ -1976,8 +2103,37 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         }
     }
 
+    private void RefreshCleanPageCacheFromHostIfNeeded()
+    {
+        if (HasDirtyPageCachePages())
+            return;
+        if (!TryGetBackingFileLength(out var hostLength))
+            return;
+
+        var cachedLength = base.Size;
+        if (cachedLength == hostLength && Mapping == null)
+            return;
+
+        if (Mapping != null)
+        {
+            // Only evict clean pages that are no longer mapped/pinned. Removing live
+            // direct-mapped pages can leave host backing ownership behind and break the
+            // next fault on the same host page.
+            foreach (var state in Mapping.SnapshotPageStates())
+            {
+                if (!state.Dirty)
+                    Mapping.TryEvictCleanPage(state.PageIndex);
+            }
+            Mapping.TruncateToSize((long)hostLength);
+        }
+
+        base.Size = hostLength;
+    }
+
     public override void Release(LinuxFile linuxFile)
     {
+        _ = FlushDirtyDataIfNeeded(linuxFile);
+        FlushHandleToDiskIfNeeded(linuxFile);
         if (linuxFile.PrivateData is SafeFileHandle handle)
         {
             Flock(linuxFile, LinuxConstants.LOCK_UN);
@@ -1988,7 +2144,31 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
     public override void Sync(LinuxFile linuxFile)
     {
-        if (linuxFile.PrivateData is SafeFileHandle handle)
+        _ = FlushDirtyDataIfNeeded(linuxFile);
+        FlushHandleToDiskIfNeeded(linuxFile);
+    }
+
+    private bool HasDirtyPageCachePages()
+    {
+        lock (_dirtyPageLock)
+            return _dirtyPageIndexes.Count != 0;
+    }
+
+    internal bool FlushDirtyDataIfNeeded(LinuxFile? linuxFile)
+    {
+        if (Type != InodeType.File || !HasDirtyPageCachePages())
+            return true;
+
+        var rc = WritePages(linuxFile, new WritePagesRequest(0, long.MaxValue, true));
+        if (rc < 0)
+            return false;
+
+        return !HasDirtyPageCachePages();
+    }
+
+    private static void FlushHandleToDiskIfNeeded(LinuxFile? linuxFile)
+    {
+        if (linuxFile?.PrivateData is SafeFileHandle handle)
             RandomAccess.FlushToDisk(handle);
     }
 
@@ -2014,8 +2194,20 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
     private int BackendWrite(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
+        return BackendWriteCore(linuxFile, buffer, offset, honorAppend: true);
+    }
+
+    private int BackendWriteAtOffset(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
+    {
+        return BackendWriteCore(linuxFile, buffer, offset, honorAppend: false);
+    }
+
+    private int BackendWriteCore(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset, bool honorAppend)
+    {
         if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
-        var append = ((linuxFile?.Flags ?? 0) & FileFlags.O_APPEND) != 0;
+        var append = honorAppend && ((linuxFile?.Flags ?? 0) & FileFlags.O_APPEND) != 0;
+        var cachedSizeBeforeWrite = Size;
+        ulong logicalEnd;
 
         if (linuxFile?.PrivateData is SafeFileHandle handle)
         {
@@ -2025,15 +2217,18 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
                 {
                     var writeOffset = RandomAccess.GetLength(handle);
                     RandomAccess.Write(handle, buffer, writeOffset);
-                    Size = (ulong)RandomAccess.GetLength(handle);
+                    logicalEnd = (ulong)(writeOffset + buffer.Length);
+                    Size = Math.Max(cachedSizeBeforeWrite, Math.Max(logicalEnd, (ulong)RandomAccess.GetLength(handle)));
                 }
             }
             else
             {
                 RandomAccess.Write(handle, buffer, offset);
-                Size = (ulong)RandomAccess.GetLength(handle);
+                logicalEnd = (ulong)(offset + buffer.Length);
+                Size = Math.Max(cachedSizeBeforeWrite, Math.Max(logicalEnd, (ulong)RandomAccess.GetLength(handle)));
             }
 
+            CTime = DateTime.Now;
             return buffer.Length;
         }
 
@@ -2047,21 +2242,36 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
             {
                 var tempWriteOffset = RandomAccess.GetLength(tempHandle);
                 RandomAccess.Write(tempHandle, buffer, tempWriteOffset);
-                Size = (ulong)RandomAccess.GetLength(tempHandle);
+                logicalEnd = (ulong)(tempWriteOffset + buffer.Length);
+                Size = Math.Max(cachedSizeBeforeWrite,
+                    Math.Max(logicalEnd, (ulong)RandomAccess.GetLength(tempHandle)));
             }
         }
         else
         {
             RandomAccess.Write(tempHandle, buffer, offset);
-            Size = (ulong)RandomAccess.GetLength(tempHandle);
+            logicalEnd = (ulong)(offset + buffer.Length);
+            Size = Math.Max(cachedSizeBeforeWrite, Math.Max(logicalEnd, (ulong)RandomAccess.GetLength(tempHandle)));
         }
 
+        CTime = DateTime.Now;
         return buffer.Length;
     }
 
     protected internal override int WriteSpan(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
-        return WriteWithPageCache(linuxFile, buffer, offset, BackendWrite);
+        var originalSize = (long)Size;
+        var rc = WriteWithPageCache(linuxFile, buffer, offset, BackendWrite);
+        if (rc > 0 && linuxFile != null && offset + rc > originalSize)
+        {
+            var startPage = offset / LinuxConstants.PageSize;
+            var endPage = (offset + rc - 1) / LinuxConstants.PageSize;
+            var syncRc = WritePages(linuxFile, new WritePagesRequest(startPage, endPage, true));
+            if (syncRc < 0)
+                return syncRc;
+        }
+
+        return rc;
     }
 
     protected override int AopsReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
@@ -2071,30 +2281,56 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         pageBuffer.Clear();
         if (request.Length == 0) return 0;
         var rc = BackendRead(linuxFile, pageBuffer[..request.Length], request.FileOffset);
-        return rc < 0 ? rc : 0;
+        if (rc < 0)
+            return rc;
+        if (rc != request.Length)
+            return -(int)Errno.EIO;
+
+        return 0;
+    }
+
+    internal override void OnMappingPageReleased(uint pageIndex, InodePageRecord record)
+    {
+        lock (_dirtyPageLock)
+        {
+            _dirtyPageIndexes.Remove(pageIndex);
+        }
+    }
+
+    internal override int SyncMappedPage(LinuxFile? linuxFile, AddressSpace mapping,
+        PageSyncRequest request, InodePageRecord record)
+    {
+        _ = linuxFile;
+        _ = mapping;
+        _ = record;
+        lock (_mappedCacheLock)
+        {
+            return _mappedPageCache?.TryFlushPage(request.PageIndex) == true ? 0 : -(int)Errno.EIO;
+        }
+    }
+
+    internal override void CompleteCachedPageSync(LinuxFile? linuxFile, AddressSpace mapping, uint pageIndex,
+        InodePageRecord? record)
+    {
+        lock (_dirtyPageLock)
+        {
+            _dirtyPageIndexes.Remove(pageIndex);
+        }
+
+        base.CompleteCachedPageSync(linuxFile, mapping, pageIndex, record);
     }
 
     protected override int AopsReadahead(LinuxFile? linuxFile, ReadaheadRequest request)
     {
         if (request.PageCount <= 0 || Mapping == null) return 0;
-        var page = new byte[LinuxConstants.PageSize];
         for (var i = 0; i < request.PageCount; i++)
         {
             var pageIndex = request.StartPageIndex + i;
             if (Mapping.PeekPage((uint)pageIndex) != IntPtr.Zero) continue;
-
-            var ptr = Mapping.GetOrCreatePage((uint)pageIndex, p =>
-            {
-                var n = BackendRead(linuxFile, page, pageIndex * LinuxConstants.PageSize);
-                unsafe
-                {
-                    var dst = new Span<byte>((void*)p, LinuxConstants.PageSize);
-                    dst.Clear();
-                    if (n > 0) page.AsSpan(0, n).CopyTo(dst);
-                }
-
-                return n >= 0;
-            }, out _, true, AllocationClass.Readahead);
+            var fileOffset = pageIndex * LinuxConstants.PageSize;
+            var readLen = (int)Math.Min(LinuxConstants.PageSize, Math.Max(0, (long)Size - fileOffset));
+            var ptr = AcquireMappingPage(linuxFile, (uint)pageIndex, fileOffset, PageCacheAccessMode.Read,
+                readLen);
 
             if (ptr == IntPtr.Zero) return 0;
         }
@@ -2111,14 +2347,14 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         if (!sync) return 0;
 
         int rc;
-        GlobalAddressSpaceCacheManager.BeginAddressSpaceWriteback();
+        SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
         try
         {
-            rc = BackendWrite(linuxFile, pageBuffer[..request.Length], request.FileOffset);
+            rc = BackendWriteAtOffset(linuxFile, pageBuffer[..request.Length], request.FileOffset);
         }
         finally
         {
-            GlobalAddressSpaceCacheManager.EndAddressSpaceWriteback();
+            SuperBlock.MemoryContext.AddressSpacePolicy.EndAddressSpaceWriteback();
         }
 
         if (rc < 0) return rc;
@@ -2129,7 +2365,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
         if (request.PageIndex >= 0 && request.PageIndex <= uint.MaxValue)
             Mapping?.ClearDirty((uint)request.PageIndex);
-        if (linuxFile != null) Sync(linuxFile);
+        FlushHandleToDiskIfNeeded(linuxFile);
         return 0;
     }
 
@@ -2180,14 +2416,14 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
             {
                 ReadOnlySpan<byte> pageData = new((void*)pagePtr, LinuxConstants.PageSize);
                 int rc;
-                GlobalAddressSpaceCacheManager.BeginAddressSpaceWriteback();
+                SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
                 try
                 {
-                    rc = BackendWrite(linuxFile, pageData[..writeLen], fileOffset);
+                    rc = BackendWriteAtOffset(linuxFile, pageData[..writeLen], fileOffset);
                 }
                 finally
                 {
-                    GlobalAddressSpaceCacheManager.EndAddressSpaceWriteback();
+                    SuperBlock.MemoryContext.AddressSpacePolicy.EndAddressSpaceWriteback();
                 }
 
                 if (rc < 0) return rc;
@@ -2202,7 +2438,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
                 Mapping.ClearDirty((uint)pageIndex);
         }
 
-        if (linuxFile != null) Sync(linuxFile);
+        FlushHandleToDiskIfNeeded(linuxFile);
         return 0;
     }
 
@@ -2238,13 +2474,14 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
         Size = (ulong)size;
         MTime = DateTime.Now;
+        CTime = MTime;
         return 0;
     }
 
     public override bool TryAcquireMappedPageHandle(LinuxFile? linuxFile, long pageIndex, long absoluteFileOffset,
-        bool writable, out IPageHandle? pageHandle)
+        bool writable, out BackingPageHandle backingPageHandle)
     {
-        pageHandle = null;
+        backingPageHandle = default;
         if (Type != InodeType.File) return false;
         if (absoluteFileOffset < 0) return false;
         if ((absoluteFileOffset & LinuxConstants.PageOffsetMask) != 0) return false;
@@ -2254,11 +2491,24 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
             _mappedPageCache ??= new MappedFilePageCache(
                 ResolveHostPath(linuxFile),
                 SuperBlock.MemoryContext.HostMemoryMapGeometry);
-            return _mappedPageCache.TryAcquirePageHandle(
-                absoluteFileOffset / LinuxConstants.PageSize,
-                (long)Size,
-                writable,
-                out pageHandle);
+            if (!_mappedPageCache.TryAcquirePageLease(
+                    absoluteFileOffset / LinuxConstants.PageSize,
+                    (long)Size,
+                    writable,
+                    out var pointer,
+                    out var releaseToken))
+                return false;
+
+            backingPageHandle = BackingPageHandle.CreateOwned(pointer, this, releaseToken);
+            return true;
+        }
+    }
+
+    protected internal override void ReleaseMappedPageHandle(long releaseToken)
+    {
+        lock (_mappedCacheLock)
+        {
+            _mappedPageCache?.ReleasePageLease(releaseToken);
         }
     }
 
@@ -2277,7 +2527,7 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
         if (pageIndex >= 0 && pageIndex <= uint.MaxValue)
             Mapping?.ClearDirty((uint)pageIndex);
-        if (linuxFile != null) Sync(linuxFile);
+        FlushHandleToDiskIfNeeded(linuxFile);
         return true;
     }
 
@@ -2291,14 +2541,13 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
 
     protected override void OnEvictCache()
     {
+        base.OnEvictCache();
         ((HostSuperBlock)SuperBlock).UnregisterInodeIdentity(this);
         lock (_mappedCacheLock)
         {
             _mappedPageCache?.Dispose();
             _mappedPageCache = null;
         }
-
-        base.OnEvictCache();
     }
 
     protected override void OnFinalizeDelete()
@@ -2312,8 +2561,8 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         var list = new List<DirectoryEntry>();
         if (Type != InodeType.Directory) return list;
 
-        list.Add(new DirectoryEntry { Name = ".", Ino = Ino, Type = InodeType.Directory });
-        list.Add(new DirectoryEntry { Name = "..", Ino = Ino, Type = InodeType.Directory });
+        list.Add(new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory });
+        list.Add(new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory });
 
         var entries = Directory.GetFileSystemEntries(ResolveHostPath());
         var sb = (HostSuperBlock)SuperBlock;
@@ -2321,36 +2570,53 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         {
             var name = Path.GetFileName(entryPath);
             if (name == HostfsMetadataStore.MetaDirName) continue;
-            var dentry = sb.GetDentry(entryPath, name, Dentries.Count > 0 ? Dentries[0] : null);
+            if (!HostSuperBlock.TryCreateFsNameFromHostName(name, out var encodedName))
+                continue;
+            var dentry = sb.GetDentry(entryPath, encodedName, Dentries.Count > 0 ? Dentries[0] : null);
             if (dentry != null)
-                list.Add(new DirectoryEntry { Name = name, Ino = dentry.Inode!.Ino, Type = dentry.Inode.Type });
+                list.Add(new DirectoryEntry
+                {
+                    Name = encodedName,
+                    Ino = dentry.Inode!.Ino,
+                    Type = dentry.Inode.Type
+                });
         }
 
         return list;
     }
 
-    public override int SetXAttr(string name, ReadOnlySpan<byte> value, int flags)
+    public override int SetXAttr(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value, int flags)
     {
         const int XATTR_CREATE = 1;
         const int XATTR_REPLACE = 2;
+        if (!TryCreateFsName(name, out var attrName))
+            return -(int)Errno.EINVAL;
         lock (_xattrLock)
         {
             EnsureXAttrsLoaded();
-            var exists = _xattrs!.ContainsKey(name);
+            var exists = _xattrs!.TryGetValue(attrName, out _);
             if ((flags & XATTR_CREATE) != 0 && exists) return -(int)Errno.EEXIST;
             if ((flags & XATTR_REPLACE) != 0 && !exists) return -(int)Errno.ENODATA;
-            _xattrs[name] = value.ToArray();
+            _xattrs!.Set(attrName, value.ToArray());
             PersistXAttrs();
             return 0;
         }
     }
 
-    public override int GetXAttr(string name, Span<byte> value)
+    public override int SetXAttr(string name, ReadOnlySpan<byte> value, int flags)
     {
+        ArgumentNullException.ThrowIfNull(name);
+        return SetXAttr(FsEncoding.EncodeUtf8(name), value, flags);
+    }
+
+    public override int GetXAttr(ReadOnlySpan<byte> name, Span<byte> value)
+    {
+        if (!TryCreateFsName(name, out var attrName))
+            return -(int)Errno.EINVAL;
         lock (_xattrLock)
         {
             EnsureXAttrsLoaded();
-            if (!_xattrs!.TryGetValue(name, out var data)) return -(int)Errno.ENODATA;
+            if (!_xattrs!.TryGetValue(attrName, out var data)) return -(int)Errno.ENODATA;
             if (value.Length == 0) return data.Length;
             if (value.Length < data.Length) return -(int)Errno.ERANGE;
             data.CopyTo(value);
@@ -2358,22 +2624,29 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         }
     }
 
+    public override int GetXAttr(string name, Span<byte> value)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return GetXAttr(FsEncoding.EncodeUtf8(name), value);
+    }
+
     public override int ListXAttr(Span<byte> list)
     {
         lock (_xattrLock)
         {
             EnsureXAttrsLoaded();
-            var names = _xattrs!.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
+            var names = _xattrs!.Select(static kv => kv.Key).OrderBy(static k => k, FsName.BytewiseComparer).ToArray();
             var required = 0;
-            foreach (var n in names) required += Encoding.UTF8.GetByteCount(n) + 1;
+            foreach (var n in names)
+                required += n.Length + 1;
             if (list.Length == 0) return required;
             if (list.Length < required) return -(int)Errno.ERANGE;
 
             var off = 0;
             foreach (var n in names)
             {
-                var nlen = Encoding.UTF8.GetBytes(n, list[off..]);
-                off += nlen;
+                n.Bytes.CopyTo(list[off..]);
+                off += n.Length;
                 list[off++] = 0;
             }
 
@@ -2381,15 +2654,23 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         }
     }
 
-    public override int RemoveXAttr(string name)
+    public override int RemoveXAttr(ReadOnlySpan<byte> name)
     {
+        if (!TryCreateFsName(name, out var attrName))
+            return -(int)Errno.EINVAL;
         lock (_xattrLock)
         {
             EnsureXAttrsLoaded();
-            if (!_xattrs!.Remove(name)) return -(int)Errno.ENODATA;
+            if (!_xattrs!.Remove(attrName)) return -(int)Errno.ENODATA;
             PersistXAttrs();
             return 0;
         }
+    }
+
+    public override int RemoveXAttr(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return RemoveXAttr(FsEncoding.EncodeUtf8(name));
     }
 
     private void EnsureXAttrsLoaded()
@@ -2397,6 +2678,51 @@ public partial class HostInode : Inode, IHostMappedCacheDropper
         if (_xattrs != null) return;
         var sb = (HostSuperBlock)SuperBlock;
         _xattrs = sb.MetadataStore.LoadXAttrs(this, ResolveHostPath());
+    }
+
+    private static bool TryDecodeHostComponent(ReadOnlySpan<byte> name, out FsName componentName, out string decoded)
+    {
+        if (!FsEncoding.TryDecodeUtf8(name, out decoded))
+        {
+            componentName = default;
+            return false;
+        }
+
+        try
+        {
+            componentName = FsName.FromBytes(name);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            componentName = default;
+            return false;
+        }
+    }
+
+    private static bool TryDecodeHostComponent(FsName name, out string decoded)
+    {
+        return FsEncoding.TryDecodeUtf8(name.Bytes, out decoded);
+    }
+
+    private static bool TryCreateFsName(ReadOnlySpan<byte> name, out FsName fsName)
+    {
+        if (!FsEncoding.IsValidUtf8(name))
+        {
+            fsName = default;
+            return false;
+        }
+
+        try
+        {
+            fsName = FsName.FromBytes(name);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            fsName = default;
+            return false;
+        }
     }
 
     private int ComputeInitialLinkCount()

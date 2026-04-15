@@ -184,13 +184,13 @@ public partial class SyscallManager
             pipe.SuperBlock = MemfdSuperBlock;
 
             // Reader
-            var rDentry = new Dentry("pipe:[read]", pipe, null, MemfdSuperBlock);
+            var rDentry = new Dentry(FsName.FromString("pipe:[read]"), pipe, null, MemfdSuperBlock);
             var rFile = new LinuxFile(rDentry, FileFlags.O_RDONLY, AnonMount);
             rFd = AllocFD(rFile);
             // pipe.AddReader(); // Handled by File ctor -> Inode.Open
 
             // Writer
-            var wDentry = new Dentry("pipe:[write]", pipe, null, MemfdSuperBlock);
+            var wDentry = new Dentry(FsName.FromString("pipe:[write]"), pipe, null, MemfdSuperBlock);
             var wFile = new LinuxFile(wDentry, FileFlags.O_WRONLY, AnonMount);
             wFd = AllocFD(wFile);
             // pipe.AddWriter(); // Handled by File ctor -> Inode.Open
@@ -246,13 +246,13 @@ public partial class SyscallManager
 
             // Reader
             var rFlags = FileFlags.O_RDONLY | baseFlags;
-            var rDentry = new Dentry("pipe:[read]", pipe, null, MemfdSuperBlock);
+            var rDentry = new Dentry(FsName.FromString("pipe:[read]"), pipe, null, MemfdSuperBlock);
             var rFile = new LinuxFile(rDentry, rFlags, AnonMount);
             rFd = AllocFD(rFile);
 
             // Writer
             var wFlags = FileFlags.O_WRONLY | baseFlags;
-            var wDentry = new Dentry("pipe:[write]", pipe, null, MemfdSuperBlock);
+            var wDentry = new Dentry(FsName.FromString("pipe:[write]"), pipe, null, MemfdSuperBlock);
             var wFile = new LinuxFile(wDentry, wFlags, AnonMount);
             wFd = AllocFD(wFile);
 
@@ -297,45 +297,60 @@ public partial class SyscallManager
     {
         const uint MFD_CLOEXEC = 0x0001;
         const uint MFD_ALLOW_SEALING = 0x0002;
+        const uint MFD_NOEXEC_SEAL = 0x0008;
+        const uint MFD_EXEC = 0x0010;
 
 
         var name = engine.ReadStringSafe(a1);
         if (name == null) return -(int)Errno.EFAULT;
 
         var flags = a2;
-        var knownFlags = MFD_CLOEXEC | MFD_ALLOW_SEALING;
+        var knownFlags = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
+        if ((flags & MFD_EXEC) != 0 && (flags & MFD_NOEXEC_SEAL) != 0) return -(int)Errno.EINVAL;
 
         try
         {
-            var inode = MemfdSuperBlock.AllocInode();
-            inode.Type = InodeType.File;
-            inode.Mode = 0x180; // 0600
-            if (inode is TmpfsInode tmpfsInode)
-                tmpfsInode.InitializeMemfd((flags & MFD_ALLOW_SEALING) != 0);
-
             var t = engine.Owner as FiberTask;
-            inode.Uid = t?.Process.EUID ?? 0;
-            inode.Gid = t?.Process.EGID ?? 0;
+            var uid = t?.Process.EUID ?? 0;
+            var gid = t?.Process.EGID ?? 0;
 
-            var display = string.IsNullOrEmpty(name) ? "memfd:anon" : $"memfd:{name}";
-            var dentry = new Dentry(display, inode, MemfdSuperBlock.Root, MemfdSuperBlock);
+            var display = string.IsNullOrEmpty(name) ? "anon" : name;
 
             var fdFlags = FileFlags.O_RDWR;
             if ((flags & MFD_CLOEXEC) != 0) fdFlags |= FileFlags.O_CLOEXEC;
-            var file = new LinuxFile(dentry, fdFlags, AnonMount);
+            var mode = (flags & MFD_EXEC) != 0 ? 0x1C0 : 0x180; // 0700 vs 0600
+            var file = MemoryContext.CreateMemfdFile(display, fdFlags, mode, uid, gid,
+                (flags & MFD_ALLOW_SEALING) != 0,
+                (flags & MFD_EXEC) != 0,
+                (flags & MFD_NOEXEC_SEAL) != 0,
+                AnonMount);
             return AllocFD(file);
         }
         catch (Exception ex)
         {
             Logger.LogError(ex, "SysMemfdCreate failed");
-            return -(int)Errno.ENOMEM;
+            return MapSyscallExceptionToErrno(ex);
         }
+    }
+
+    private static int ImplOpen(SyscallManager sm, RentedUserBytes path, uint flags, uint mode,
+        PathLocation startLoc = default)
+    {
+        return ImplOpen(sm, path.UnsafeBuffer, path.Length, flags, mode, startLoc);
     }
 
     private static int ImplOpen(SyscallManager sm, string path, uint flags, uint mode, PathLocation startLoc = default)
     {
-        Logger.LogInformation($"[Open] Path='{path}' Flags={flags} Mode={mode}");
+        var pathBytes = FsEncoding.EncodeUtf8(path);
+        return ImplOpen(sm, pathBytes, pathBytes.Length, flags, mode, startLoc);
+    }
+
+    private static int ImplOpen(SyscallManager sm, byte[] pathBytes, int pathLength, uint flags, uint mode,
+        PathLocation startLoc = default)
+    {
+        Logger.LogInformation("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
+            FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
         const uint O_TMPFILE_MASK = 0x400000;
         var createdHere = false;
         var accessMode = flags & 3u;
@@ -347,7 +362,8 @@ public partial class SyscallManager
         var task = sm.CurrentTask;
 
         var lookupFlags = noFollow ? LookupFlags.None : LookupFlags.FollowSymlink;
-        var lookupData = sm.PathWalker.PathWalkWithData(path, startLoc.IsValid ? startLoc : null, lookupFlags);
+        var lookupData =
+            sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
         if (lookupData.HasError && lookupData.ErrorCode != -(int)Errno.ENOENT)
             return lookupData.ErrorCode;
 
@@ -371,14 +387,10 @@ public partial class SyscallManager
 
             if (mount != null && mount.IsReadOnly) return -(int)Errno.EROFS;
 
-            var t = sm.CurrentTask;
-            var uid = t?.Process.EUID ?? 0;
-            var gid = t?.Process.EGID ?? 0;
-
             var tmpName = $".tmpfile.{Guid.NewGuid():N}";
-            var anonDentry = new Dentry(tmpName, null, dentry, dentry.SuperBlock);
-            var finalMode = DacPolicy.ApplyUmask((int)mode, t?.Process.Umask ?? 0);
-            var createRc = dentry.Inode.Create(anonDentry, finalMode, uid, gid);
+            var anonDentry = new Dentry(FsName.FromString(tmpName), null, dentry, dentry.SuperBlock);
+            var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, dentry.Inode, (int)mode, false);
+            var createRc = dentry.Inode.Create(anonDentry, create.Mode, create.Uid, create.Gid);
             if (createRc < 0)
                 return createRc;
 
@@ -398,7 +410,8 @@ public partial class SyscallManager
             if (wantCreate)
             {
                 var noFollowData =
-                    sm.PathWalker.PathWalkWithData(path, startLoc.IsValid ? startLoc : null, LookupFlags.None);
+                    sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
+                        LookupFlags.None);
                 if (noFollowData.HasError && noFollowData.ErrorCode != -(int)Errno.ENOENT)
                     return noFollowData.ErrorCode;
 
@@ -407,48 +420,62 @@ public partial class SyscallManager
                     if (wantExcl)
                         return -(int)Errno.EEXIST;
 
-                    if (noFollowData.Path.Dentry.Inode.Readlink(out var target) == 0 && !string.IsNullOrEmpty(target))
+                    byte[]? targetBytes;
+                    if (noFollowData.Path.Dentry.Inode.Readlink(out targetBytes) == 0 && targetBytes is { Length: > 0 })
                     {
-                        string createPath;
-                        if (target[0] == '/')
+                        byte[] createPath;
+                        if (targetBytes[0] == (byte)'/')
                         {
-                            createPath = target;
+                            createPath = targetBytes;
                         }
                         else
                         {
-                            var symlinkLastSlash = path.LastIndexOf('/');
-                            var symlinkParentPath = symlinkLastSlash == -1 ? "" :
-                                symlinkLastSlash == 0 ? "/" : path[..symlinkLastSlash];
-                            createPath = string.IsNullOrEmpty(symlinkParentPath) || symlinkParentPath == "."
-                                ? target
-                                : $"{symlinkParentPath.TrimEnd('/')}/{target}";
+                            var symlinkLastSlash = Array.LastIndexOf(pathBytes, (byte)'/', pathLength - 1, pathLength);
+                            var symlinkParentLength = symlinkLastSlash switch
+                            {
+                                < 0 => 0,
+                                0 => 1,
+                                _ => symlinkLastSlash
+                            };
+                            if (symlinkParentLength == 0)
+                            {
+                                createPath = targetBytes;
+                            }
+                            else
+                            {
+                                var trimmedParentLength = symlinkParentLength;
+                                while (trimmedParentLength > 1 &&
+                                       pathBytes[trimmedParentLength - 1] == (byte)'/')
+                                    trimmedParentLength--;
+                                createPath = new byte[trimmedParentLength + 1 + targetBytes.Length];
+                                Array.Copy(pathBytes, 0, createPath, 0, trimmedParentLength);
+                                createPath[trimmedParentLength] = (byte)'/';
+                                Array.Copy(targetBytes, 0, createPath, trimmedParentLength + 1, targetBytes.Length);
+                            }
                         }
 
-                        if (!string.Equals(createPath, path, StringComparison.Ordinal))
-                            return ImplOpen(sm, createPath, flags, mode, startLoc);
+                        if (!pathBytes.AsSpan(0, pathLength).SequenceEqual(createPath))
+                            return ImplOpen(sm, createPath, createPath.Length, flags, mode, startLoc);
                     }
                 }
 
-                var lastSlash = path.LastIndexOf('/');
-                var parentPath = lastSlash == -1 ? "" : lastSlash == 0 ? "/" : path[..lastSlash];
-                var name = lastSlash == -1 ? path : path[(lastSlash + 1)..];
+                var (parentLoc, name, createErr) =
+                    sm.PathWalker.PathWalkForCreate(pathBytes, pathLength, startLoc.IsValid ? startLoc : null);
+                if (createErr != 0)
+                    return createErr;
 
-                var parentLoc = sm.PathWalk(parentPath == "" ? "." : parentPath, startLoc.IsValid ? startLoc : null);
                 var parentDentry = parentLoc.Dentry;
                 var parentMount = parentLoc.Mount;
-
-                if (parentDentry == null || parentDentry.Inode == null) return -(int)Errno.ENOENT;
+                if (parentDentry == null || parentDentry.Inode == null)
+                    return -(int)Errno.ENOENT;
 
                 // Check if parent mount is read-only (for create operation)
                 if (parentMount != null && parentMount.IsReadOnly) return -(int)Errno.EROFS;
 
-                var t = sm.CurrentTask;
-                var uid = t?.Process.EUID ?? 0;
-                var gid = t?.Process.EGID ?? 0;
-
                 dentry = new Dentry(name, null, parentDentry, parentDentry.SuperBlock);
-                var createMode = DacPolicy.ApplyUmask((int)mode, t?.Process.Umask ?? 0);
-                var createRc2 = parentDentry.Inode.Create(dentry, createMode, uid, gid);
+                var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, parentDentry.Inode,
+                    (int)mode, false);
+                var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;
                 createdHere = true;
@@ -473,6 +500,12 @@ public partial class SyscallManager
 
             if (dentry.Inode?.Type == InodeType.Directory && (accessMode != 0 || wantTrunc || wantCreate))
                 return -(int)Errno.EISDIR;
+            if (dentry.Inode?.Type == InodeType.Socket)
+                return -(int)Errno.ENXIO;
+            if (dentry.Inode?.Type == InodeType.Fifo &&
+                accessMode == (int)FileFlags.O_WRONLY &&
+                ((FileFlags)flags & FileFlags.O_NONBLOCK) != 0)
+                return -(int)Errno.ENXIO;
 
             if (task?.Process != null && dentry.Inode != null)
             {
@@ -522,16 +555,17 @@ public partial class SyscallManager
         }
         catch (Exception ex)
         {
-            Logger.LogInformation(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}", path, flags,
-                mode);
+            Logger.LogInformation(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}",
+                FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
             return MapSyscallExceptionToErrno(ex);
         }
     }
 
     private async ValueTask<int> SysOpen(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var path = engine.ReadStringSafe(a1);
-        if (path == null) return -(int)Errno.EFAULT;
+        var pathErr = ReadPathArgumentBytes(a1, out var path);
+        if (pathErr != 0) return pathErr;
+        using var _ = path;
 
         return ImplOpen(this, path, a2, a3);
     }
@@ -539,8 +573,9 @@ public partial class SyscallManager
     private async ValueTask<int> SysOpenAt(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var dfd = (int)a1;
-        var path = engine.ReadStringSafe(a2);
-        if (path == null) return -(int)Errno.EFAULT;
+        var pathErr = ReadPathArgumentBytes(a2, out var path);
+        if (pathErr != 0) return pathErr;
+        using var _ = path;
 
         var startLoc = PathLocation.None;
         if (dfd == -100) // AT_FDCWD
@@ -550,7 +585,7 @@ public partial class SyscallManager
         else
         {
             var f = GetFD(dfd);
-            if (f != null) startLoc = new PathLocation(f.Dentry, f.Mount);
+            if (f != null) startLoc = f.LivePath;
             else return -(int)Errno.EBADF;
         }
 
@@ -560,8 +595,9 @@ public partial class SyscallManager
     private async ValueTask<int> SysOpenAt2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var dirfd = (int)a1;
-        var path = engine.ReadStringSafe(a2);
-        if (path == null) return -(int)Errno.EFAULT;
+        var pathErr = ReadPathArgumentBytes(a2, out var path);
+        if (pathErr != 0) return pathErr;
+        using var _ = path;
 
         var howPtr = a3;
         var howSize = a4;
@@ -575,11 +611,11 @@ public partial class SyscallManager
         var mode = BinaryPrimitives.ReadUInt64LittleEndian(howBuf.AsSpan(8, 8));
 
         PathLocation startAt = default;
-        if (dirfd != -100 && !path.StartsWith("/"))
+        if (dirfd != -100 && !path.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
             if (fdir == null) return -(int)Errno.EBADF;
-            startAt = new PathLocation(fdir.Dentry, fdir.Mount);
+            startAt = fdir.LivePath;
         }
 
         return ImplOpen(this, path, (uint)flags, (uint)mode, startAt);
@@ -662,12 +698,15 @@ public partial class SyscallManager
         if (f.OpenedInode == null)
             return -(int)Errno.EINVAL;
 
+        var writeStartOffset = offset == -1 ? f.Position : offset;
         var iovList = new ArraySegment<Iovec>(iovs, 0, iovCnt);
         var rc = await f.OpenedInode.WriteV(engine, f, task, iovList, offset, flags);
 
-        // Truncation check happens natively on writing but if we need ProcessAddressSpaceSync.NotifyInodeTruncated:
         if (rc > 0 && f.OpenedInode is Inode inode)
         {
+            ProcessAddressSpaceSync.NotifyFileContentChanged(sm.Mem, engine, inode, writeStartOffset, rc);
+
+            // Truncation check happens natively on writing but if we need ProcessAddressSpaceSync.NotifyInodeTruncated:
             var sizeAfterWrite = (long)inode.Size;
             ProcessAddressSpaceSync.NotifyInodeTruncated(sm.Mem, engine, inode, sizeAfterWrite);
         }
