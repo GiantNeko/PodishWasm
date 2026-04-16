@@ -829,8 +829,12 @@ public partial class SyscallManager
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
 
         PathLocation loc;
-        if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && a2 == 0)
+        if (a2 == 0)
         {
+            if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+                return -(int)Errno.EFAULT;
+            if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
+                return -(int)Errno.EINVAL;
             var file = GetFD(dirfd);
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
@@ -842,9 +846,14 @@ public partial class SyscallManager
             using var pathLease = path;
             if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && path.IsEmpty)
             {
-                var file = GetFD(dirfd);
-                if (file == null) return -(int)Errno.EBADF;
-                loc = file.LivePath;
+                if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+                    loc = CurrentWorkingDirectory;
+                else
+                {
+                    var file = GetFD(dirfd);
+                    if (file == null) return -(int)Errno.EBADF;
+                    loc = file.LivePath;
+                }
                 goto LocResolvedUtimens32;
             }
 
@@ -902,8 +911,12 @@ LocResolvedUtimens32:
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
 
         PathLocation loc;
-        if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && a2 == 0)
+        if (a2 == 0)
         {
+            if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+                return -(int)Errno.EFAULT;
+            if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
+                return -(int)Errno.EINVAL;
             var file = GetFD(dirfd);
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
@@ -915,9 +928,14 @@ LocResolvedUtimens32:
             using var pathLease = path;
             if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && path.IsEmpty)
             {
-                var file = GetFD(dirfd);
-                if (file == null) return -(int)Errno.EBADF;
-                loc = file.LivePath;
+                if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+                    loc = CurrentWorkingDirectory;
+                else
+                {
+                    var file = GetFD(dirfd);
+                    if (file == null) return -(int)Errno.EBADF;
+                    loc = file.LivePath;
+                }
                 goto LocResolvedUtimens64;
             }
 
@@ -1411,9 +1429,6 @@ LocResolvedUtimens64:
     private async ValueTask<int> SysStatx(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var dirfd = (int)a1;
-        var pathErr = ReadPathArgumentBytes(a2, out var path, allowEmpty: true);
-        if (pathErr != 0) return pathErr;
-        using var pathLease = path;
         var flags = a3;
         var mask = a4;
         var statxAddr = a5;
@@ -1429,6 +1444,33 @@ LocResolvedUtimens64:
             syncFlags != LinuxConstants.AT_STATX_FORCE_SYNC &&
             syncFlags != LinuxConstants.AT_STATX_DONT_SYNC)
             return -(int)Errno.EINVAL;
+
+        if (a2 == 0)
+        {
+            if ((flags & LinuxConstants.AT_EMPTY_PATH) == 0)
+                return -(int)Errno.EFAULT;
+            if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+            {
+                if (!WriteStatx(engine, statxAddr, CurrentWorkingDirectory.Dentry!.Inode!, mask,
+                        CurrentWorkingDirectory.Mount))
+                    return -(int)Errno.EFAULT;
+
+                return 0;
+            }
+
+            var f = GetFD(dirfd);
+            if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
+            RefreshHostfsProjectionForCaller(this, f.OpenedInode);
+
+            if (!WriteStatx(engine, statxAddr, f.OpenedInode, mask, f.Mount))
+                return -(int)Errno.EFAULT;
+
+            return 0;
+        }
+
+        var pathErr = ReadPathArgumentBytes(a2, out var path, allowEmpty: true);
+        if (pathErr != 0) return pathErr;
+        using var pathLease = path;
 
         if (path.IsEmpty && (flags & LinuxConstants.AT_EMPTY_PATH) != 0)
         {
@@ -1609,12 +1651,22 @@ LocResolvedUtimens64:
         if (file == null) return -(int)Errno.EBADF;
         var inode = file.OpenedInode;
         if (inode == null) return -(int)Errno.EBADF;
+        var task = engine.Owner as FiberTask;
 
+        BlockingHostOperationDebug.Trace(
+            $"SysFsync begin fd={(int)a1} inode={inode.Ino} tid={task?.TID} thread={Environment.CurrentManagedThreadId}");
         ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file);
-        var writebackRc = inode.WritePages(file, new WritePagesRequest(0, long.MaxValue, true));
+        var writebackRc = inode.WritePages(file, new WritePagesRequest(0, long.MaxValue,
+            PageWritebackMode.WritebackOnly));
+        BlockingHostOperationDebug.Trace(
+            $"SysFsync after-writeback fd={(int)a1} inode={inode.Ino} tid={task?.TID} rc={writebackRc}");
         if (writebackRc < 0 && writebackRc != -(int)Errno.EOPNOTSUPP && writebackRc != -(int)Errno.EROFS)
             return writebackRc;
-        inode.Sync(file);
+        var durableRc = await inode.FlushWritebackToDurableAsync(file, task);
+        BlockingHostOperationDebug.Trace(
+            $"SysFsync after-durable fd={(int)a1} inode={inode.Ino} tid={task?.TID} rc={durableRc}");
+        if (durableRc < 0 && durableRc != -(int)Errno.EOPNOTSUPP && durableRc != -(int)Errno.EROFS)
+            return durableRc;
         return 0;
     }
 
